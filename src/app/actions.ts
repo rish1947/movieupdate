@@ -1,14 +1,13 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { syncCity } from "@/lib/catalog";
 import { deliver, telegram, usableChannels, type Settings } from "@/lib/notify/send";
 import { getProvider } from "@/lib/providers";
 import { adminClient, must } from "@/lib/supabase/admin";
-import { requireUser, userClient } from "@/lib/supabase/server";
+import { requireUser } from "@/lib/supabase/server";
 import { localDate } from "@/lib/time";
 import { FORMATS, TIME_SLOTS, type Movie, type Theater } from "@/lib/types";
 
@@ -20,28 +19,14 @@ const failure = (e: unknown, message: string): FormState => {
 };
 
 // ---------------------------------------------------------------- account
-export async function authenticate(_: FormState, form: FormData): Promise<FormState> {
-  const input = z.object({ email: z.email(), password: z.string().min(8) }).safeParse(Object.fromEntries(form));
-  if (!input.success) return { error: "Enter a valid email and a password of at least 8 characters." };
-  const supabase = await userClient();
-  if (form.get("intent") === "signup") {
-    const h = await headers();
-    const origin = h.get("origin") ?? `https://${h.get("host")}`;
-    const { data, error } = await supabase.auth.signUp({
-      ...input.data, options: { emailRedirectTo: `${origin}/auth/callback` },
-    });
-    if (error) return { error: error.message };
-    if (!data.session) return { ok: "Check your inbox and confirm your email, then sign in." };
-  } else {
-    const { error } = await supabase.auth.signInWithPassword(input.data);
-    if (error) return { error: error.message };
-  }
+export async function authenticate(_state: FormState, _form: FormData): Promise<FormState> {
+  void _state;
+  void _form;
   redirect("/");
 }
 
 export async function signOut() {
-  await (await userClient()).auth.signOut();
-  redirect("/login");
+  redirect("/");
 }
 
 // ---------------------------------------------------------------- watch rules
@@ -82,7 +67,7 @@ const ruleSchema = z.object({
 export type RuleInput = z.infer<typeof ruleSchema>;
 
 export async function createRule(input: RuleInput): Promise<FormState> {
-  const { supabase } = await requireUser();
+  const { supabase, user } = await requireUser();
   const parsed = ruleSchema.safeParse(input);
   if (!parsed.success) return { error: parsed.error.issues[0].message };
   const r = parsed.data;
@@ -94,7 +79,7 @@ export async function createRule(input: RuleInput): Promise<FormState> {
     if (!(await inCity("movies", r.movie_ids)) || !(await inCity("theaters", r.theater_ids))) {
       return { error: "Some choices are no longer listed in this city. Pick the city again." };
     }
-    await must(supabase.from("watch_rules").insert({ ...r, target_dates: [...new Set(r.target_dates)].sort() }));
+    await must(supabase.from("watch_rules").insert({ ...r, user_id: user.id, target_dates: [...new Set(r.target_dates)].sort() }));
   } catch (e) {
     return failure(e, "Could not save the alert. Try again.");
   }

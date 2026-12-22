@@ -1,31 +1,34 @@
-import { createServerClient } from "@supabase/ssr";
-import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
+import type { User } from "@supabase/supabase-js";
+import { adminClient } from "./admin";
 
-/** Acts as the signed-in user, under row-level security. */
-export async function userClient() {
-  const store = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
-    {
-      cookies: {
-        getAll: () => store.getAll(),
-        setAll(list) {
-          try {
-            for (const { name, value, options } of list) store.set(name, value, options);
-          } catch {
-            // Server Components cannot set cookies; proxy.ts refreshes the session instead.
-          }
-        },
-      },
-    },
-  );
-}
+const DEFAULT_OWNER_EMAIL = "owner@moviestatus.local";
+let cachedOwner: User | null = null;
 
+/**
+ * Single-workspace mode (no sign-in required).
+ * Returns the server admin client and a single default owner user in auth.users,
+ * creating one automatically on first run.
+ */
 export async function requireUser() {
-  const supabase = await userClient();
-  const { data } = await supabase.auth.getUser();
-  if (!data.user) redirect("/login");
-  return { supabase, user: data.user };
+  const supabase = adminClient();
+  if (!cachedOwner) {
+    const { data, error } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1 });
+    if (error) throw new Error(`Auth: ${error.message}`);
+    let owner = data.users[0] ?? null;
+    if (!owner) {
+      const created = await supabase.auth.admin.createUser({
+        email: DEFAULT_OWNER_EMAIL,
+        email_confirm: true,
+      });
+      if (created.error || !created.data.user) {
+        throw new Error(`Auth: ${created.error?.message ?? "Could not initialize default user"}`);
+      }
+      owner = created.data.user;
+    }
+    await supabase
+      .from("notification_settings")
+      .upsert({ user_id: owner.id }, { onConflict: "user_id", ignoreDuplicates: true });
+    cachedOwner = owner;
+  }
+  return { supabase, user: cachedOwner };
 }
