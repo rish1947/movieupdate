@@ -1,7 +1,6 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { redirect } from "next/navigation";
 import { z } from "zod";
 import { syncCity } from "@/lib/catalog";
 import { deliver, telegram, usableChannels, type Settings } from "@/lib/notify/send";
@@ -17,17 +16,6 @@ const failure = (e: unknown, message: string): FormState => {
   console.error(e);
   return { error: message };
 };
-
-// ---------------------------------------------------------------- account
-export async function authenticate(_state: FormState, _form: FormData): Promise<FormState> {
-  void _state;
-  void _form;
-  redirect("/");
-}
-
-export async function signOut() {
-  redirect("/");
-}
 
 // ---------------------------------------------------------------- watch rules
 export async function loadCity(cityId: string): Promise<{ movies: Movie[]; theaters: Theater[]; error?: string }> {

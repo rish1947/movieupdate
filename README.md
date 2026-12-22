@@ -28,8 +28,9 @@ It has no BookMyShow or District scraper. BookMyShow blocks automated requests, 
 ### Deploy
 
 1. Connect the repository in Netlify and add the variables from `.env.example`. `NEXT_PUBLIC_*` values are built in, so redeploy after changing them.
-2. In Supabase, under Authentication, URL Configuration, set the Site URL to your Netlify URL and add `https://YOUR-SITE/auth/callback` as a redirect URL.
-3. Create your account, then turn off new sign-ups in Supabase. Otherwise anyone who finds the site can register and use your email quota.
+2. Open `https://YOUR-SITE/unlock?key=YOUR_ACCESS_KEY` once on each device. A cookie remembers it for a year. In an app installed on an iPhone's Home Screen, you may need to enter the key once more.
+
+Anyone with that link controls the site, so keep it private. To lock out every device, change `ACCESS_KEY` and redeploy. Without a valid `ACCESS_KEY` the site stays locked.
 
 Resend's `onboarding@resend.dev` sender only delivers to your own Resend account address. Verify a domain to email anyone else.
 
