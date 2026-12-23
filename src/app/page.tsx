@@ -2,8 +2,7 @@ import { deleteRule, setRuleActive } from "@/app/actions";
 import { RuleForm } from "@/components/rule-form";
 import { syncCities, syncCity } from "@/lib/catalog";
 import { getProvider } from "@/lib/providers";
-import { currentUsage, loadKeys } from "@/lib/providers/keys";
-import { checkAccount } from "@/lib/providers/serpapi";
+import { loadKeys } from "@/lib/providers/keys";
 import { adminClient, must } from "@/lib/supabase/admin";
 import { requireUser } from "@/lib/supabase/server";
 import { formatDate, localDate } from "@/lib/time";
@@ -21,19 +20,6 @@ export default async function Watchlist() {
   }
   const now = new Date();
   const keys = provider.freeform ? await loadKeys(adminClient()) : [];
-  const envSecrets = (process.env.SERPAPI_API_KEYS || process.env.SERPAPI_API_KEY || "")
-    .split(",").map((k) => k.trim()).filter(Boolean);
-  let envLeft = 0;
-  if (provider.freeform && !keys.length && envSecrets.length) {
-    const accounts = await Promise.all(envSecrets.map((s) => checkAccount(s).catch(() => null)));
-    envLeft = accounts.reduce((n, a) => n + (a?.valid ? a.left : 0), 0);
-  }
-  const live = provider.freeform
-    ? {
-        keys: keys.filter((k) => k.is_active).map((k) => ({ id: k.id, label: k.label, left: currentUsage(k, now).left })),
-        envLeft,
-      }
-    : undefined;
   const rules = await must<(WatchRule & { cities: City })[]>(
     supabase.from("watch_rules").select("*, cities(*)").order("created_at", { ascending: false }),
   );
@@ -51,14 +37,25 @@ export default async function Watchlist() {
   const today = localDate(now);
 
   const defaultCity = cities.find((c) => c.external_id === "payyannur");
-  let initialCatalog: { movies: Movie[]; theaters: Theater[] } | undefined;
+  let initialCatalog: { movies: Movie[]; theaters: Theater[]; openedDates: Record<string, string[]> } | undefined;
   if (defaultCity) {
     await syncCity(adminClient(), provider, defaultCity.id).catch((e) => console.error(e));
     const [movies, theaters] = await Promise.all([
       must<Movie[]>(supabase.from("movies").select("*").eq("city_id", defaultCity.id).neq("status", "ended").order("title")),
       must<Theater[]>(supabase.from("theaters").select("*").eq("city_id", defaultCity.id).order("name")),
     ]);
-    initialCatalog = { movies, theaters };
+    const openedDates: Record<string, string[]> = {};
+    if (movies.length) {
+      const snaps = await must<{ movie_id: string; show_date: string }[]>(
+        supabase.from("showtime_snapshots").select("movie_id, show_date")
+          .in("movie_id", movies.map((m) => m.id)).eq("is_listed", true).gte("show_date", today),
+      );
+      for (const s of snaps) {
+        const dList = (openedDates[s.movie_id] ??= []);
+        if (!dList.includes(s.show_date)) dList.push(s.show_date);
+      }
+    }
+    initialCatalog = { movies, theaters, openedDates };
   }
 
   return (
@@ -69,7 +66,7 @@ export default async function Watchlist() {
           <RuleForm
             cities={cities}
             today={today}
-            live={live}
+            isLive={Boolean(provider.freeform)}
             defaultCityId={defaultCity?.id}
             initialCatalog={initialCatalog}
           />

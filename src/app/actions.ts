@@ -21,7 +21,9 @@ const failure = (e: unknown, message: string): FormState => {
 };
 
 // ---------------------------------------------------------------- watch rules
-export async function loadCity(cityId: string): Promise<{ movies: Movie[]; theaters: Theater[]; error?: string }> {
+export async function loadCity(
+  cityId: string,
+): Promise<{ movies: Movie[]; theaters: Theater[]; openedDates: Record<string, string[]>; error?: string }> {
   const { supabase } = await requireUser();
   const id = z.uuid().parse(cityId);
   let error: string | undefined;
@@ -35,7 +37,18 @@ export async function loadCity(cityId: string): Promise<{ movies: Movie[]; theat
     must<Movie[]>(supabase.from("movies").select("*").eq("city_id", id).neq("status", "ended").order("title")),
     must<Theater[]>(supabase.from("theaters").select("*").eq("city_id", id).order("name")),
   ]);
-  return { movies, theaters, error };
+  const openedDates: Record<string, string[]> = {};
+  if (movies.length) {
+    const snaps = await must<{ movie_id: string; show_date: string }[]>(
+      supabase.from("showtime_snapshots").select("movie_id, show_date")
+        .in("movie_id", movies.map((m) => m.id)).eq("is_listed", true).gte("show_date", localDate(new Date())),
+    );
+    for (const s of snaps) {
+      const list = (openedDates[s.movie_id] ??= []);
+      if (!list.includes(s.show_date)) list.push(s.show_date);
+    }
+  }
+  return { movies, theaters, openedDates, error };
 }
 
 const ruleSchema = z.object({
