@@ -26,11 +26,6 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html lang="en" className={`${geist.variable} antialiased`}>
       <body className="min-h-screen font-sans">
         <Nav />
-        {(process.env.SHOWTIME_PROVIDER || "mock") === "mock" && (
-          <p className="bg-soft px-4 py-2 text-center text-sm">
-            Demo mode: movies, theaters and showtimes are simulated. Connect a showtime source for real alerts.
-          </p>
-        )}
         <main className="mx-auto max-w-5xl px-4 py-6">{children}</main>
       </body>
     </html>

@@ -42,7 +42,6 @@ export default async function SettingsPage() {
         <h2 className="mb-2 font-semibold">Showtime API keys</h2>
         <p className="mb-4 text-sm text-muted">
           Live showtimes come from Google through SerpApi. Keys are stored on the server and never shown again.
-          {process.env.SHOWTIME_PROVIDER !== "serpapi" && " They are not in use yet: set SHOWTIME_PROVIDER=serpapi on the server."}
         </p>
         <ApiKeys keys={keys.map((k) => toView(k, now))} />
       </section>
