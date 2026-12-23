@@ -1,13 +1,13 @@
 import { deleteRule, setRuleActive } from "@/app/actions";
 import { RuleForm } from "@/components/rule-form";
-import { syncCities } from "@/lib/catalog";
+import { syncCities, syncCity } from "@/lib/catalog";
 import { getProvider } from "@/lib/providers";
 import { currentUsage, loadKeys } from "@/lib/providers/keys";
 import { checkAccount } from "@/lib/providers/serpapi";
 import { adminClient, must } from "@/lib/supabase/admin";
 import { requireUser } from "@/lib/supabase/server";
 import { formatDate, localDate } from "@/lib/time";
-import type { City, WatchRule } from "@/lib/types";
+import type { City, Movie, Theater, WatchRule } from "@/lib/types";
 
 export default async function Watchlist() {
   const { supabase } = await requireUser();
@@ -50,11 +50,30 @@ export default async function Watchlist() {
   const list = (ids: string[]) => ids.map((id) => names.get(id) ?? "No longer listed").join(", ");
   const today = localDate(now);
 
+  const defaultCity = cities.find((c) => c.external_id === "payyannur");
+  let initialCatalog: { movies: Movie[]; theaters: Theater[] } | undefined;
+  if (defaultCity) {
+    await syncCity(adminClient(), provider, defaultCity.id).catch((e) => console.error(e));
+    const [movies, theaters] = await Promise.all([
+      must<Movie[]>(supabase.from("movies").select("*").eq("city_id", defaultCity.id).neq("status", "ended").order("title")),
+      must<Theater[]>(supabase.from("theaters").select("*").eq("city_id", defaultCity.id).order("name")),
+    ]);
+    initialCatalog = { movies, theaters };
+  }
+
   return (
     <div className="grid items-start gap-6 lg:grid-cols-[3fr_2fr]">
       <section className="card">
         <h1 className="mb-4 text-xl font-semibold">New alert</h1>
-        {cities.length ? <RuleForm cities={cities} today={today} live={live} /> : (
+        {cities.length ? (
+          <RuleForm
+            cities={cities}
+            today={today}
+            live={live}
+            defaultCityId={defaultCity?.id}
+            initialCatalog={initialCatalog}
+          />
+        ) : (
           <p>No cities are available. The showtime source may be paused or misconfigured.</p>
         )}
       </section>

@@ -73,10 +73,21 @@ function parseLocation(name: string) {
 /** Present when showtimes come from Google through SerpApi. */
 export type Live = { keys: { id: string; label: string; left: number }[]; envLeft?: number };
 
-export function RuleForm({ cities, today, live }: { cities: City[]; today: string; live?: Live }) {
-  const [district, setDistrict] = useState("");
-  const [cityId, setCityId] = useState("");
-  const [catalog, setCatalog] = useState<{ movies: Movie[]; theaters: Theater[] }>({ movies: [], theaters: [] });
+export function RuleForm({
+  cities, today, live, defaultCityId, initialCatalog,
+}: {
+  cities: City[];
+  today: string;
+  live?: Live;
+  defaultCityId?: string;
+  initialCatalog?: { movies: Movie[]; theaters: Theater[] };
+}) {
+  const defaultCity = defaultCityId ? cities.find((c) => c.id === defaultCityId) : undefined;
+  const [district, setDistrict] = useState(() => (defaultCity ? parseLocation(defaultCity.name).district : ""));
+  const [cityId, setCityId] = useState(() => defaultCity?.id ?? "");
+  const [catalog, setCatalog] = useState<{ movies: Movie[]; theaters: Theater[] }>(
+    () => initialCatalog ?? { movies: [], theaters: [] },
+  );
   const [rule, setRule] = useState<Omit<RuleInput, "city_id">>(EMPTY);
   const [anyDate, setAnyDate] = useState(false);
   const [state, setState] = useState<FormState>({});
