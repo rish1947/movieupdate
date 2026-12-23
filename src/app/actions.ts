@@ -336,3 +336,68 @@ export async function sendTest(): Promise<FormState> {
     return failure(e, "Could not send the test. Try again.");
   }
 }
+
+export async function sendRuleTest(ruleId: string): Promise<FormState> {
+  const { user } = await requireUser();
+  const id = z.uuid().parse(ruleId);
+  const db = adminClient();
+  try {
+    const since = new Date(Date.now() - 15_000).toISOString();
+    const recent = await must<unknown[]>(
+      db.from("notification_logs").select("id").eq("user_id", user.id)
+        .eq("watch_rule_id", id).gte("created_at", since).limit(1),
+    );
+    if (recent.length) return { error: "Wait a few seconds before testing this alert again." };
+
+    const [rule, settings, subs] = await Promise.all([
+      must<{
+        id: string; movie_ids: string[]; theater_ids: string[]; target_dates: string[];
+        mode: string; channels: Record<string, boolean>; cities: { name: string };
+      }>(db.from("watch_rules").select("id, movie_ids, theater_ids, target_dates, mode, channels, cities(name)")
+        .eq("id", id).eq("user_id", user.id).single()),
+      loadSettings(user.id),
+      must<unknown[]>(db.from("push_subscriptions").select("id").eq("user_id", user.id).limit(1)),
+    ]);
+
+    const channels = usableChannels(settings, subs.length > 0).filter((c) => rule.channels[c]);
+    if (!channels.length) {
+      return { error: "No channel enabled for this alert is set up yet. Check Settings." };
+    }
+
+    const [movies, theaters] = await Promise.all([
+      rule.movie_ids.length
+        ? must<{ title: string }[]>(db.from("movies").select("title").in("id", rule.movie_ids)) : [],
+      rule.theater_ids.length
+        ? must<{ name: string }[]>(db.from("theaters").select("name").in("id", rule.theater_ids)) : [],
+    ]);
+    const movieTitle = movies.map((m) => m.title).join(", ") || "Your movie";
+    const where = theaters.length ? theaters.map((t) => t.name).join(", ") : rule.cities.name;
+    const payload = {
+      kind: "test" as const,
+      demo: false,
+      movie: movieTitle,
+      city: rule.cities.name,
+      date: rule.target_dates[0],
+      note: `Test alert for ${movieTitle} (${where}). Your alert channels are working.`,
+    };
+
+    const results = await Promise.all(channels.map(async (channel) => {
+      const logId = crypto.randomUUID();
+      const error = await deliver(db, channel, settings, payload, logId).then(() => null, (e: Error) => e.message);
+      await must(db.from("notification_logs").insert({
+        id: logId, user_id: user.id, watch_rule_id: rule.id, channel, payload, attempts: 1,
+        status: error ? "failed" : "sent", error_message: error, sent_at: error ? null : new Date().toISOString(),
+      }));
+      return { channel, error };
+    }));
+
+    const bad = results.filter((r) => r.error);
+    const good = results.filter((r) => !r.error).map((r) => r.channel).join(", ");
+    return {
+      ok: good ? `Test sent to: ${good}.` : undefined,
+      error: bad.length ? bad.map((b) => `${b.channel} failed (${b.error})`).join("; ") : undefined,
+    };
+  } catch (e) {
+    return failure(e, "Could not send test alert. Try again.");
+  }
+}
