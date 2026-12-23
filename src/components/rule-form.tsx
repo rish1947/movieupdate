@@ -71,7 +71,7 @@ function parseLocation(name: string) {
 }
 
 /** Present when showtimes come from Google through SerpApi. */
-export type Live = { keys: { id: string; label: string; left: number }[] };
+export type Live = { keys: { id: string; label: string; left: number }[]; envLeft?: number };
 
 export function RuleForm({ cities, today, live }: { cities: City[]; today: string; live?: Live }) {
   const [district, setDistrict] = useState("");
@@ -133,7 +133,8 @@ export function RuleForm({ cities, today, live }: { cities: City[]; today: strin
 
   const movieCount = Math.max(1, rule.movie_ids.length + rule.movie_titles.length);
   const perDay = searchesPerDay(rule.poll_interval_minutes, rule.midnight_drop_mode) * movieCount;
-  const left = live?.keys.filter((k) => !rule.api_key_id || k.id === rule.api_key_id).reduce((n, k) => n + k.left, 0) ?? 0;
+  const dbLeft = live?.keys.filter((k) => !rule.api_key_id || k.id === rule.api_key_id).reduce((n, k) => n + k.left, 0) ?? 0;
+  const left = live?.keys.length ? dbLeft : (live?.envLeft ?? 0);
 
   function submit(e: React.FormEvent) {
     e.preventDefault();

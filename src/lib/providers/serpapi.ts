@@ -8,6 +8,17 @@ const TIMEOUT_MS = 10_000;
 
 const response = z.object({
   error: z.string().optional(),
+  local_results: z.object({
+    places: z.array(z.object({
+      title: z.string().min(1),
+      address: z.string().optional(),
+    })).optional(),
+  }).optional(),
+  organic_results: z.array(z.object({
+    link: z.string().optional(),
+    title: z.string().optional(),
+    snippet: z.string().optional(),
+  })).optional(),
   showtimes: z.array(z.object({
     day: z.string().optional(),
     date: z.string().optional(),
@@ -97,6 +108,70 @@ export function parseShowtimes(body: Response_, today: string) {
   return { dates, unread };
 }
 
+const JUNK_MOVIE = /^(movies?|cinemas?|showtimes?|book\s|tickets?|online\s|now\s+showing|upcoming|malayalam|tamil|hindi|english|telugu|kannada|\d+\s+more)/i;
+
+function cleanMovieTitle(raw: string): string | null {
+  const s = raw
+    .replace(/\s*\(\d{4}\)\s*$/g, "")
+    .replace(/\.\s*(?:U|UA\d*\+?|A|S)\s*\|.*$/i, "")
+    .replace(/\s+and\s+\d+\s+more.*$/i, "")
+    .replace(/\.+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s || s.length < 2 || s.length > 60) return null;
+  if (JUNK_MOVIE.test(s)) return null;
+  if (/\b(theatres?|theaters?|cinemas?|bookmyshow|district|ticketnew|showtimes?)\b/i.test(s)) return null;
+  // Normalize "Title - Subtitle" vs "Title: Subtitle" when deduplicating later
+  return s;
+}
+
+export function parseCatalog(body: Response_) {
+  const movieMap = new Map<string, { id: string; title: string; status: "now_showing" }>();
+  const addMovie = (raw: string) => {
+    const title = cleanMovieTitle(raw);
+    if (!title) return;
+    const id = slug(title);
+    if (!id || movieMap.has(id)) return;
+    movieMap.set(id, { id, title, status: "now_showing" });
+  };
+
+  for (const item of body.organic_results ?? []) {
+    const snippet = item.snippet ?? "";
+    const link = (item.link ?? "").toLowerCase();
+    // 1. TicketNew / District bullet-separated lists: "Movie A · Movie B · Movie C."
+    if ((link.includes("ticketnew.com") || link.includes("district.in")) && snippet.includes("·")) {
+      for (const part of snippet.split("·")) addMovie(part);
+    }
+    // 2. District semicolon lists: "Movies in Thrissur ; Ramayana. U | Malayalam ; Moonwalk. UA16+ | Tamil"
+    if (link.includes("district.in") && snippet.includes(";")) {
+      for (const part of snippet.split(";").slice(1)) addMovie(part);
+    }
+    // 3. seats.movie / similar: "12 movies are running in Thrissur: Movie A, Movie B, Movie C and 6 more."
+    const running = snippet.match(/movies?\s+(?:are\s+)?(?:running|playing|now\s+showing)\s+in\s+[^:]+:\s*([^.]+)/i);
+    if (running) {
+      for (const part of running[1].split(",")) addMovie(part);
+    }
+  }
+
+  const theaterMap = new Map<string, { id: string; name: string; area: string | null }>();
+  for (const p of body.local_results?.places ?? []) {
+    const id = slug(p.title) || p.title;
+    if (!theaterMap.has(id)) {
+      theaterMap.set(id, { id, name: p.title, area: p.address ?? null });
+    }
+  }
+  for (const entry of body.showtimes ?? []) {
+    for (const t of entry.theaters ?? []) {
+      const id = slug(t.name) || t.name;
+      if (!theaterMap.has(id)) {
+        theaterMap.set(id, { id, name: t.name, area: t.address ?? null });
+      }
+    }
+  }
+
+  return { movies: [...movieMap.values()], theaters: [...theaterMap.values()] };
+}
+
 /**
  * Google's showtimes, read through SerpApi. One search covers every date Google lists, so the dates
  * of one movie share a request within a run: make a new provider for each run.
@@ -105,22 +180,9 @@ export function serpapiProvider(
   keys: KeyPool, clock: () => Date = () => new Date(), fetcher: typeof fetch = fetch,
 ): ShowtimeProvider {
   const searches = new Map<string, Promise<ReturnType<typeof parseShowtimes>>>();
+  const catalogs = new Map<string, Promise<ReturnType<typeof parseCatalog>>>();
 
-  async function search(cityId: string, title: string, keyIds?: string[] | null) {
-    const params = new URLSearchParams({
-      engine: "google", google_domain: "google.co.in", gl: "in", hl: "en",
-      no_cache: "true", // SerpApi's cache lasts an hour, which would hide a new opening
-    });
-    const gps = cityId.match(/^gps:(-?[\d.]+),(-?[\d.]+)$/);
-    if (gps) {
-      params.set("q", `${title} showtimes`);
-      params.set("lat", gps[1]);
-      params.set("lon", gps[2]);
-    } else {
-      const place = searchPlace(cityId);
-      params.set("q", `${title} showtimes ${place.town}`);
-      params.set("location", place.location);
-    }
+  async function request(params: URLSearchParams, keyIds?: string[] | null): Promise<Response_> {
     for (const key of await keys.candidates(keyIds)) {
       params.set("api_key", key.secret);
       let res: Response;
@@ -158,14 +220,51 @@ export function serpapiProvider(
       await keys.record(key, { counted: true });
       // These cost a search each time, so pause instead of retrying at once.
       if (!parsed.success) throw new ProviderBlockedError("SerpApi's showtimes format has changed");
-      const result = parseShowtimes(parsed.data, localDate(clock()));
-      if (!result.dates.size && result.unread.length) {
-        throw new ProviderBlockedError(`Could not read Google's show dates ("${result.unread[0]}")`);
-      }
-      return result;
+      return parsed.data;
     }
     if (!keys.remembers) throw new ProviderBlockedError(NO_ENV_KEY);
     throw new QuotaError(keyIds ?? null);
+  }
+
+  async function fetchCatalog(cityId: string) {
+    let pending = catalogs.get(cityId);
+    if (!pending) {
+      pending = (async () => {
+        const place = searchPlace(cityId);
+        const params = new URLSearchParams({
+          engine: "google", google_domain: "google.co.in", gl: "in", hl: "en",
+          q: `movies playing in ${place.town}`,
+          location: place.location,
+        });
+        const data = await request(params);
+        return parseCatalog(data);
+      })();
+      catalogs.set(cityId, pending);
+    }
+    return pending;
+  }
+
+  async function search(cityId: string, title: string, keyIds?: string[] | null) {
+    const params = new URLSearchParams({
+      engine: "google", google_domain: "google.co.in", gl: "in", hl: "en",
+      no_cache: "true", // SerpApi's cache lasts an hour, which would hide a new opening
+    });
+    const gps = cityId.match(/^gps:(-?[\d.]+),(-?[\d.]+)$/);
+    if (gps) {
+      params.set("q", `${title} showtimes`);
+      params.set("lat", gps[1]);
+      params.set("lon", gps[2]);
+    } else {
+      const place = searchPlace(cityId);
+      params.set("q", `${title} showtimes ${place.town}`);
+      params.set("location", place.location);
+    }
+    const data = await request(params, keyIds);
+    const result = parseShowtimes(data, localDate(clock()));
+    if (!result.dates.size && result.unread.length) {
+      throw new ProviderBlockedError(`Could not read Google's show dates ("${result.unread[0]}")`);
+    }
+    return result;
   }
 
   return {
@@ -173,9 +272,8 @@ export function serpapiProvider(
     isDemo: false,
     freeform: true,
     listCities: async () => CITIES.map(([id, name]) => ({ id, name })),
-    // Google has no catalog to list: movies are typed in, and theaters are learned from results.
-    listMovies: async () => [],
-    listTheaters: async () => [],
+    listMovies: async (cityId) => (await fetchCatalog(cityId)).movies,
+    listTheaters: async (cityId) => (await fetchCatalog(cityId)).theaters,
     async getShowtimes({ cityId, movieId, title, date, keyIds, onNote }) {
       const id = JSON.stringify([cityId, movieId, keyIds]);
       let pending = searches.get(id);

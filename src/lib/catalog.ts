@@ -64,12 +64,18 @@ export async function syncCities(db: SupabaseClient, provider: ShowtimeProvider)
   });
 }
 
-/** Refresh a city's movies and theaters, at most once every six hours. */
+/** Refresh a city's movies and theaters, at most once every six hours (unless still empty). */
 export async function syncCity(db: SupabaseClient, provider: ShowtimeProvider, cityId: string) {
   const city = await must<{ external_id: string; catalog_synced_at: string | null }>(
     db.from("cities").select("external_id, catalog_synced_at").eq("id", cityId).eq("provider", provider.name).single(),
   );
-  if (city.catalog_synced_at && Date.now() - Date.parse(city.catalog_synced_at) < STALE_MS) return;
+  if (city.catalog_synced_at && Date.now() - Date.parse(city.catalog_synced_at) < STALE_MS) {
+    const [m, t] = await Promise.all([
+      must<{ id: string }[]>(db.from("movies").select("id").eq("city_id", cityId).neq("status", "ended").limit(1)),
+      must<{ id: string }[]>(db.from("theaters").select("id").eq("city_id", cityId).limit(1)),
+    ]);
+    if (m.length || t.length) return;
+  }
   await guarded(db, provider, async () => {
     const [movies, theaters] = await Promise.all([
       provider.listMovies(city.external_id), provider.listTheaters(city.external_id),

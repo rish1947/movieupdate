@@ -3,6 +3,7 @@ import { RuleForm } from "@/components/rule-form";
 import { syncCities } from "@/lib/catalog";
 import { getProvider } from "@/lib/providers";
 import { currentUsage, loadKeys } from "@/lib/providers/keys";
+import { checkAccount } from "@/lib/providers/serpapi";
 import { adminClient, must } from "@/lib/supabase/admin";
 import { requireUser } from "@/lib/supabase/server";
 import { formatDate, localDate } from "@/lib/time";
@@ -20,8 +21,18 @@ export default async function Watchlist() {
   }
   const now = new Date();
   const keys = provider.freeform ? await loadKeys(adminClient()) : [];
+  const envSecrets = (process.env.SERPAPI_API_KEYS || process.env.SERPAPI_API_KEY || "")
+    .split(",").map((k) => k.trim()).filter(Boolean);
+  let envLeft = 0;
+  if (provider.freeform && !keys.length && envSecrets.length) {
+    const accounts = await Promise.all(envSecrets.map((s) => checkAccount(s).catch(() => null)));
+    envLeft = accounts.reduce((n, a) => n + (a?.valid ? a.left : 0), 0);
+  }
   const live = provider.freeform
-    ? { keys: keys.filter((k) => k.is_active).map((k) => ({ id: k.id, label: k.label, left: currentUsage(k, now).left })) }
+    ? {
+        keys: keys.filter((k) => k.is_active).map((k) => ({ id: k.id, label: k.label, left: currentUsage(k, now).left })),
+        envLeft,
+      }
     : undefined;
   const rules = await must<(WatchRule & { cities: City })[]>(
     supabase.from("watch_rules").select("*, cities(*)").order("created_at", { ascending: false }),
