@@ -12,7 +12,8 @@ export default async function Watchlist() {
   const provider = getProvider();
   const loadCities = () => must<City[]>(supabase.from("cities").select("*").eq("provider", provider.name).order("name"));
   let cities = await loadCities();
-  if (!cities.length) {
+  const needsSync = !cities.length || (provider.isDemo && cities.length < (await provider.listCities()).length);
+  if (needsSync) {
     await syncCities(adminClient(), provider).catch((e) => console.error(e));
     cities = await loadCities();
   }

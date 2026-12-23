@@ -35,7 +35,14 @@ function Group({ legend, children }: { legend: string; children: React.ReactNode
   );
 }
 
+function parseLocation(name: string) {
+  const parts = name.split(" — ");
+  if (parts.length === 2) return { district: parts[0], town: parts[1] };
+  return { district: "Other Cities", town: name };
+}
+
 export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
+  const [district, setDistrict] = useState("");
   const [cityId, setCityId] = useState("");
   const [catalog, setCatalog] = useState<{ movies: Movie[]; theaters: Theater[] }>({ movies: [], theaters: [] });
   const [rule, setRule] = useState<Omit<RuleInput, "city_id">>(EMPTY);
@@ -44,8 +51,25 @@ export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
   const [pending, start] = useTransition();
   const set = (patch: Partial<RuleInput>) => setRule((r) => ({ ...r, ...patch }));
 
+  const grouped = new Map<string, { city: City; town: string }[]>();
+  for (const c of cities) {
+    const { district: d, town } = parseLocation(c.name);
+    const list = grouped.get(d) ?? [];
+    list.push({ city: c, town });
+    grouped.set(d, list);
+  }
+  const districts = [...grouped.keys()].sort((a, b) =>
+    a === "Other Cities" ? 1 : b === "Other Cities" ? -1 : a.localeCompare(b),
+  );
+  const towns = district ? (grouped.get(district) ?? []).sort((a, b) => a.town.localeCompare(b.town)) : [];
+
   const quickDates = Array.from({ length: 10 }, (_, i) => addDays(today, i));
   const dates = [...new Set([...quickDates, ...rule.target_dates])].sort();
+
+  function chooseDistrict(next: string) {
+    setDistrict(next);
+    chooseCity("");
+  }
 
   function chooseCity(id: string) {
     setCityId(id);
@@ -83,13 +107,23 @@ export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
 
   return (
     <form onSubmit={submit} className="space-y-6">
-      <label className="block">
-        <span className="legend block">City</span>
-        <select className="input" value={cityId} onChange={(e) => chooseCity(e.target.value)} disabled={pending} required>
-          <option value="">Choose a city</option>
-          {cities.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-        </select>
-      </label>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <label className="block">
+          <span className="legend block">District / Region</span>
+          <select className="input" value={district} onChange={(e) => chooseDistrict(e.target.value)} disabled={pending} required>
+            <option value="">Choose a district</option>
+            {districts.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select>
+        </label>
+
+        <label className="block">
+          <span className="legend block">City / Town</span>
+          <select className="input" value={cityId} onChange={(e) => chooseCity(e.target.value)} disabled={pending || !district} required>
+            <option value="">{district ? "Choose a city / town" : "Pick a district first"}</option>
+            {towns.map(({ city, town }) => <option key={city.id} value={city.id}>{town}</option>)}
+          </select>
+        </label>
+      </div>
 
       {cityId && (
         <>
