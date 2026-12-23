@@ -1,27 +1,12 @@
 "use client";
 
-import { useActionState, useEffect, useState, useTransition } from "react";
+import { useActionState, useEffect, useState } from "react";
 import {
   saveSettings, sendTest, subscribePush, telegramDisconnect, telegramLink, telegramVerify, unsubscribePush, type FormState,
 } from "@/app/actions";
 import type { Settings } from "@/lib/notify/send";
 import { Message } from "./message";
-
-/** Run an action, keeping its message and never leaving the button stuck. */
-function useTask() {
-  const [state, setState] = useState<FormState>({});
-  const [pending, start] = useTransition();
-  const run = (task: () => Promise<FormState | void>) =>
-    start(async () => {
-      try {
-        setState((await task()) ?? {});
-      } catch (e) {
-        console.error(e);
-        setState({ error: "That didn't work. Try again." });
-      }
-    });
-  return { state, pending, run };
-}
+import { useTask } from "./use-task";
 
 export function SettingsForm({ settings }: { settings: Settings }) {
   const [state, action, pending] = useActionState(saveSettings, {});

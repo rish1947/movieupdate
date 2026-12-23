@@ -6,7 +6,8 @@ import { render } from "../notify/message";
 import type { BookingEvent, Snapshot, WatchRule } from "../types";
 import { planAlerts } from "./alerts";
 import { diffShowtimes } from "./diff";
-import { cooldownMinutes, dueTargets, pollInterval } from "./schedule";
+import { resolveRule } from "./match";
+import { cooldownMinutes, dueTargets, pollInterval, searchesPerDay } from "./schedule";
 
 const NOW = new Date("2026-12-23T18:42:00+05:30");
 const D = "2026-12-25";
@@ -15,7 +16,7 @@ const snap = (o: Partial<Snapshot> = {}): Snapshot => ({
   format: "3D", language: null, availability_status: "available", booking_url: null, is_listed: true, ...o,
 });
 const rule = (o: Partial<WatchRule> = {}): WatchRule => ({
-  id: "r1", user_id: "u1", city_id: "c1", mode: "specific_theaters", movie_ids: ["m1"], theater_ids: ["t1"],
+  id: "r1", user_id: "u1", city_id: "c1", mode: "specific_theaters", movie_ids: ["m1"], theater_ids: ["t1"], theater_queries: [], radius_km: 15, poll_interval_minutes: 15, api_key_id: null,
   target_dates: [D], preferred_time_slots: [], preferred_formats: [], notify_on_open: true, notify_on_new_show: true,
   notify_on_status_change: true, midnight_drop_mode: false, channels: { email: true }, is_active: true,
   expires_at: null, created_at: "2026-12-23T10:00:00Z", ...o,
@@ -99,20 +100,33 @@ describe("planAlerts", () => {
 
 describe("schedule", () => {
   const at = (t: string) => new Date(`2026-12-23T${t}:00+05:30`);
-  it("adapts the interval to urgency and time of day", () => {
-    const q = { date: D, waiting: true, midnightDrop: false };
-    expect(pollInterval({ ...q, now: NOW })).toBe(2);
-    expect(pollInterval({ ...q, waiting: false, now: NOW })).toBe(10);
-    expect(pollInterval({ ...q, date: "2026-12-30", now: NOW })).toBe(10);
-    expect(pollInterval({ ...q, now: at("03:00") })).toBe(30);
-    expect(pollInterval({ ...q, midnightDrop: true, now: at("03:00") })).toBe(2);
+  it("uses the rule's interval, slower once settled and overnight", () => {
+    const r = rule({ poll_interval_minutes: 5 });
+    expect(pollInterval(r, true, NOW)).toBe(5);
+    expect(pollInterval(r, false, NOW)).toBe(60);
+    expect(pollInterval(r, true, at("03:00"))).toBe(30);
+    expect(pollInterval(rule({ poll_interval_minutes: 5, midnight_drop_mode: true }), true, at("03:00"))).toBe(5);
+  });
+  it("estimates searches a day, overnight slowdown included", () => {
+    expect([5, 15, 30, 60].map((m) => searchesPerDay(m, false))).toEqual([238, 86, 48, 24]);
+    expect(searchesPerDay(5, true)).toBe(288);
+  });
+  it("lets the most frequent rule set the pace, and any unpinned rule free the key choice", () => {
+    const fast = rule({ id: "r2", poll_interval_minutes: 5, api_key_id: "k2" });
+    expect(dueTargets([rule({ api_key_id: "k1" }), fast], [], new Map(), NOW)).toMatchObject([{ intervalMinutes: 5, keyIds: ["k1", "k2"] }]);
+    expect(dueTargets([rule(), fast], [], new Map(), NOW)).toMatchObject([{ keyIds: null }]);
+  });
+  it("stops checking for an open-only rule once every chosen theater is open", () => {
+    const r = rule({ theater_ids: ["t1", "t2"], notify_on_new_show: false, notify_on_status_change: false });
+    expect(dueTargets([r], [snap()], new Map(), NOW)).toHaveLength(1);
+    expect(dueTargets([r], [snap(), snap({ id: "s2", theater_id: "t2" })], new Map(), NOW)).toEqual([]);
   });
   it("fetches each movie+date once however many rules want it, and drops past dates", () => {
     const rules = [rule({ target_dates: ["2026-12-20", D] }), rule({ id: "r2", mode: "city_wide", theater_ids: [] })];
     expect(dueTargets(rules, [], new Map(), NOW).map((t) => t.date)).toEqual([D]);
   });
   it("stays urgent while any rule is still waiting", () => {
-    const polled = new Map([[`m1|${D}`, new Date(NOW.getTime() - 3 * 60_000).toISOString()]]);
+    const polled = new Map([[`m1|${D}`, new Date(NOW.getTime() - 16 * 60_000).toISOString()]]);
     expect(dueTargets([rule()], [snap()], polled, NOW)).toEqual([]);
     expect(dueTargets([rule(), rule({ id: "r2", theater_ids: ["t2"] })], [snap()], polled, NOW)).toHaveLength(1);
   });
@@ -122,8 +136,25 @@ describe("schedule", () => {
   });
 });
 
+describe("resolveRule", () => {
+  const theater = (id: string, name: string, distance_km: number | null = null) =>
+    ({ id, city_id: "c1", external_id: id, name, area: null, distance_km });
+  it("matches parts of theater names, ignoring case and punctuation, in that city only", () => {
+    const r = resolveRule(rule({ theater_ids: [], theater_queries: ["pvr lulu", "ragam"] }),
+      [theater("t1", "PVR: Lulu Mall"), theater("t2", "Jos"), { ...theater("t3", "PVR Lulu"), city_id: "c2" }]);
+    expect(r.theater_ids).toEqual(["t1"]);
+    // "ragam" has not appeared yet, so the rule is still waiting even though PVR is open
+    expect(dueTargets([r], [snap()], new Map(), NOW)).toMatchObject([{ intervalMinutes: 15 }]);
+  });
+  it("keeps theaters within the radius, or of unknown distance", () => {
+    const r = resolveRule(rule({ mode: "nearest_theaters", theater_ids: [], radius_km: 10 }),
+      [theater("t1", "A", 9.9), theater("t2", "B", 10.1), theater("t3", "C")]);
+    expect(r.theater_ids).toEqual(["t1", "t3"]);
+  });
+});
+
 describe("providers", () => {
-  const q = { cityId: "kochi", movieId: "doomsday", date: D };
+  const q = { cityId: "kochi", movieId: "doomsday", title: "Doomsday", date: D };
   it("demo data opens the day-after-tomorrow theaters gradually", async () => {
     const count = async (t: string) => new Set((await mockProvider(() => new Date(t)).getShowtimes(q)).map((s) => s.theater.id)).size;
     expect(await count("2026-12-22T23:59:00+05:30")).toBe(0);

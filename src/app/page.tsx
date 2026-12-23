@@ -2,6 +2,7 @@ import { deleteRule, setRuleActive } from "@/app/actions";
 import { RuleForm } from "@/components/rule-form";
 import { syncCities } from "@/lib/catalog";
 import { getProvider } from "@/lib/providers";
+import { currentUsage, loadKeys } from "@/lib/providers/keys";
 import { adminClient, must } from "@/lib/supabase/admin";
 import { requireUser } from "@/lib/supabase/server";
 import { formatDate, localDate } from "@/lib/time";
@@ -10,13 +11,18 @@ import type { City, WatchRule } from "@/lib/types";
 export default async function Watchlist() {
   const { supabase } = await requireUser();
   const provider = getProvider();
-  const loadCities = () => must<City[]>(supabase.from("cities").select("*").eq("provider", provider.name).order("name"));
+  const loadCities = () => must<City[]>(supabase.from("cities").select("*").eq("provider", provider.name).is("lat", null).order("name"));
   let cities = await loadCities();
-  const needsSync = !cities.length || (provider.isDemo && cities.length < (await provider.listCities()).length);
+  const needsSync = !cities.length || ((provider.isDemo || provider.freeform) && cities.length < (await provider.listCities()).length);
   if (needsSync) {
     await syncCities(adminClient(), provider).catch((e) => console.error(e));
     cities = await loadCities();
   }
+  const now = new Date();
+  const keys = provider.freeform ? await loadKeys(adminClient()) : [];
+  const live = provider.freeform
+    ? { keys: keys.filter((k) => k.is_active).map((k) => ({ id: k.id, label: k.label, left: currentUsage(k, now).left })) }
+    : undefined;
   const rules = await must<(WatchRule & { cities: City })[]>(
     supabase.from("watch_rules").select("*, cities(*)").order("created_at", { ascending: false }),
   );
@@ -31,13 +37,13 @@ export default async function Watchlist() {
     lookup("theaters", "name", rules.flatMap((r) => r.theater_ids)),
   ]);
   const list = (ids: string[]) => ids.map((id) => names.get(id) ?? "No longer listed").join(", ");
-  const today = localDate(new Date());
+  const today = localDate(now);
 
   return (
     <div className="grid items-start gap-6 lg:grid-cols-[3fr_2fr]">
       <section className="card">
         <h1 className="mb-4 text-xl font-semibold">New alert</h1>
-        {cities.length ? <RuleForm cities={cities} today={today} /> : (
+        {cities.length ? <RuleForm cities={cities} today={today} live={live} /> : (
           <p>No cities are available. The showtime source may be paused or misconfigured.</p>
         )}
       </section>
@@ -59,8 +65,11 @@ export default async function Watchlist() {
                   {r.target_dates.length ? r.target_dates.map(formatDate).join(" · ") : "Any upcoming date"}
                 </p>
                 <p className="text-sm text-muted">
-                  {r.mode === "city_wide" ? `Any theater in ${r.cities.name}` : `${list(r.theater_ids)}, ${r.cities.name}`}
+                  {r.mode === "city_wide" ? `Any theater in ${r.cities.name}`
+                    : r.mode === "nearest_theaters" ? `${r.cities.name}, within ${r.radius_km} km`
+                      : `${[...(r.theater_ids.length ? [list(r.theater_ids)] : []), ...r.theater_queries.map((q) => `“${q}”`)].join(", ")}, ${r.cities.name}`}
                 </p>
+                <p className="text-sm text-muted">Every {r.poll_interval_minutes} min{r.api_key_id && `, using ${keys.find((k) => k.id === r.api_key_id)?.label ?? "one API key"} only`}</p>
                 {(r.preferred_formats.length > 0 || r.preferred_time_slots.length > 0 || r.midnight_drop_mode) && (
                   <p className="text-sm text-muted">
                     {[...r.preferred_formats, ...r.preferred_time_slots, ...(r.midnight_drop_mode ? ["midnight drop"] : [])].join(", ")}

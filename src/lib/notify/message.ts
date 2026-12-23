@@ -24,23 +24,32 @@ const MAX_THEATERS = 6;
 const MAX_SHOWS = 8;
 
 export function safeUrl(url: string | null | undefined) {
-  return url && /^https?:\/\//i.test(url) ? url : null;
+  return url && /^https?:\/\//i.test(url) && URL.canParse(url) ? url : null;
 }
+
+const LISTED_NOTE = "From Google's listings. Book on BookMyShow, District or the theater's own site.";
+
+/** Google's links open its listing, not a booking page. */
+export const linkLabel = (url: string) =>
+  /(^|\.)google\.[a-z.]+$/.test(new URL(url).hostname) ? "See on Google" : "Book now";
 
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 export function render(p: AlertPayload) {
-  const headline =
-    (p.demo ? "[DEMO] " : "") + (p.kind === "open" && !p.detectedAt ? "🎟️ Booking is open" : HEADLINE[p.kind]);
   const theaters = p.theaters ?? [];
+  // Google says a show is on, not whether tickets are left.
+  const listedOnly = theaters.length > 0 && theaters.every((t) => t.shows.every((s) => s.status === "listed"));
   const blocks = theaters.slice(0, MAX_THEATERS).map((t) => {
     const more = t.shows.length - MAX_SHOWS;
     const shows = t.shows.slice(0, MAX_SHOWS)
-      .map((s) => `${formatTime(s.time)}${s.format ? ` ${s.format}` : ""} (${STATUS_LABEL[s.status]})`)
+      .map((s) => `${formatTime(s.time)}${s.format ? ` ${s.format}` : ""}${s.status === "listed" ? "" : ` (${STATUS_LABEL[s.status]})`}`)
       .join(" | ");
     return { name: t.name, url: safeUrl(t.url), shows: more > 0 ? `${shows} | +${more} more` : shows };
   });
+  const headline = (p.demo ? "[DEMO] " : "") + (
+    p.kind !== "open" ? HEADLINE[p.kind] : listedOnly ? "🎟️ Showtimes are up!" : p.detectedAt ? HEADLINE.open : "🎟️ Booking is open"
+  );
   const facts: [string, string][] = [];
   if (p.movie) facts.push(["Movie", p.movie]);
   if (p.city) facts.push(["City", p.city]);
@@ -51,7 +60,7 @@ export function render(p: AlertPayload) {
 
   const text = [
     headline, ...facts.map(([k, v]) => `${k}: ${v}`),
-    ...blocks.map((b) => `\n${b.name}\n${b.shows}`), extra, p.note ?? "",
+    ...blocks.map((b) => `\n${b.name}\n${b.shows}`), extra, listedOnly ? LISTED_NOTE : "", p.note ?? "",
   ].filter(Boolean).join("\n");
 
   const html = `<div style="font-family:system-ui,sans-serif;max-width:560px;margin:auto;color:#1d1a16">
@@ -59,8 +68,8 @@ export function render(p: AlertPayload) {
 ${facts.map(([k, v]) => `<div><b>${k}:</b> ${escapeHtml(v)}</div>`).join("\n")}
 ${blocks.map((b) => `<div style="margin-top:16px;padding:12px;border:1px solid #ddd;border-radius:8px">
 <b>${escapeHtml(b.name)}</b><div style="margin:6px 0">${escapeHtml(b.shows)}</div>
-${b.url ? `<a href="${escapeHtml(b.url)}" style="display:inline-block;padding:8px 14px;background:#b3261e;color:#fff;border-radius:6px;text-decoration:none">Book now</a>` : ""}</div>`).join("\n")}
-${extra ? `<p>${extra}</p>` : ""}${p.note ? `<p>${escapeHtml(p.note)}</p>` : ""}</div>`;
+${b.url ? `<a href="${escapeHtml(b.url)}" style="display:inline-block;padding:8px 14px;background:#b3261e;color:#fff;border-radius:6px;text-decoration:none">${linkLabel(b.url)}</a>` : ""}</div>`).join("\n")}
+${extra ? `<p>${extra}</p>` : ""}${listedOnly ? `<p>${LISTED_NOTE}</p>` : ""}${p.note ? `<p>${escapeHtml(p.note)}</p>` : ""}</div>`;
 
   const subject = [headline, p.movie, p.date && formatDate(p.date)].filter(Boolean).join(" · ");
   const pushBody = [

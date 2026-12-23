@@ -8,5 +8,5 @@ export default async () => {
   console.log(JSON.stringify(summary));
 };
 
-// The scheduler ticks every 2 minutes; most ticks find nothing due and exit without a request.
-export const config: Config = { schedule: "*/2 * * * *" };
+// The scheduler ticks every 5 minutes; many ticks find nothing due and exit without a request.
+export const config: Config = { schedule: "*/5 * * * *" };

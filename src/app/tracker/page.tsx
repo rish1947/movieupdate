@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { AutoRefresh } from "@/components/auto-refresh";
-import { safeUrl } from "@/lib/notify/message";
+import { linkLabel, safeUrl } from "@/lib/notify/message";
 import { getProvider } from "@/lib/providers";
 import { fetchAll, must } from "@/lib/supabase/admin";
 import { requireUser } from "@/lib/supabase/server";
@@ -11,6 +11,7 @@ import { STATUS_LABEL, type BookingEvent, type City, type Movie, type Snapshot, 
 export const metadata: Metadata = { title: "Tracker" };
 
 const PILL: Record<Status, string> = {
+  listed: "bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200",
   available: "bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200",
   filling_fast: "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200",
   almost_full: "bg-orange-200 text-orange-950 dark:bg-orange-950 dark:text-orange-200",
@@ -39,7 +40,7 @@ export default async function Tracker({ searchParams }: PageProps<"/tracker">) {
   const today = localDate(new Date());
 
   const [targets, state] = await Promise.all([
-    fetchAll<{ movie_id: string; show_date: string; last_polled_at: string; movies: Movie & { cities: City } }>((a, b) =>
+    fetchAll<{ movie_id: string; show_date: string; last_polled_at: string; note: string | null; movies: Movie & { cities: City } }>((a, b) =>
       supabase.from("poll_targets").select("*, movies!inner(*, cities!inner(*))").eq("movies.cities.provider", provider.name)
         .gte("show_date", today).order("show_date").order("movie_id").range(a, b)),
     must<{ cooldown_until: string | null; last_run_at: string | null } | null>(
@@ -83,7 +84,7 @@ export default async function Tracker({ searchParams }: PageProps<"/tracker">) {
         .order("detected_at", { ascending: false }).limit(50)),
   ]);
   const theaters = [...Map.groupBy(shows, (s) => s.theater_id).values()]
-    .sort((a, b) => a[0].theaters.name.localeCompare(b[0].theaters.name));
+    .sort((a, b) => (a[0].theaters.distance_km ?? 0) - (b[0].theaters.distance_km ?? 0) || a[0].theaters.name.localeCompare(b[0].theaters.name));
   const href = (q: Record<string, string>) => `/tracker?${new URLSearchParams(q)}`;
 
   return (
@@ -103,7 +104,7 @@ export default async function Tracker({ searchParams }: PageProps<"/tracker">) {
       <section className="card">
         <h2 className="text-lg font-semibold">{movie.title}, {formatDate(target.show_date)}</h2>
         <p className="mb-4 text-sm text-muted">Last checked {formatTimestamp(target.last_polled_at)}</p>
-        {!theaters.length && <p>No showtimes are listed for this date.</p>}
+        {!theaters.length && <p>No showtimes are listed for this date. {target.note}</p>}
         <ul className="divide-y divide-line">
           {theaters.map((list) => {
             const url = safeUrl(list.find((s) => s.booking_url)?.booking_url);
@@ -112,16 +113,17 @@ export default async function Tracker({ searchParams }: PageProps<"/tracker">) {
                 <div className="sm:w-56 sm:shrink-0">
                   <p className="font-medium">{list[0].theaters.name}</p>
                   <p className="text-sm text-muted">{list[0].theaters.area}</p>
+                  {list[0].theaters.distance_km != null && <p className="text-sm text-muted">{list[0].theaters.distance_km} km away</p>}
                 </div>
                 <ul className="flex flex-1 flex-wrap gap-2">
                   {list.map((s) => (
                     <li key={s.id} className={`rounded-lg px-3 py-1.5 text-sm ${PILL[s.availability_status]}`}>
                       <span className="font-semibold">{formatTime(s.show_time)}</span> {s.format}
-                      <span className="block text-xs">{STATUS_LABEL[s.availability_status]}</span>
+                      {s.availability_status !== "listed" && <span className="block text-xs">{STATUS_LABEL[s.availability_status]}</span>}
                     </li>
                   ))}
                 </ul>
-                {url && <a href={url} target="_blank" rel="noreferrer" className="btn-quiet">Book</a>}
+                {url && <a href={url} target="_blank" rel="noreferrer" className="btn-quiet">{linkLabel(url)}</a>}
               </li>
             );
           })}

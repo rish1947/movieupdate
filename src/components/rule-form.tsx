@@ -3,14 +3,16 @@
 import { useState, useTransition } from "react";
 import { createRule, loadCity, type FormState, type RuleInput } from "@/app/actions";
 import { addDays, formatDate } from "@/lib/time";
-import { CHANNELS, FORMATS, TIME_SLOTS, type City, type Movie, type Theater } from "@/lib/types";
+import { searchesPerDay } from "@/lib/engine/schedule";
+import { CHANNELS, FORMATS, INTERVALS, RADII, TIME_SLOTS, type City, type Movie, type Theater } from "@/lib/types";
 import { Message } from "./message";
 
 const SLOT_LABEL = { morning: "Morning", matinee: "Matinee (12–4 PM)", evening: "Evening (4–8 PM)", night: "Night" };
 const CHANNEL_LABEL = { push: "Push", telegram: "Telegram", email: "Email" };
 
 const EMPTY = {
-  mode: "specific_theaters", movie_ids: [], theater_ids: [], target_dates: [], preferred_time_slots: [],
+  mode: "specific_theaters", movie_ids: [], movie_titles: [], theater_ids: [], theater_queries: [], origin: null,
+  radius_km: 15, poll_interval_minutes: 15, api_key_id: null, target_dates: [], preferred_time_slots: [],
   preferred_formats: [], notify_on_open: true, notify_on_new_show: true, notify_on_status_change: false,
   midnight_drop_mode: false, channels: { push: true, telegram: true, email: true },
 } satisfies Omit<RuleInput, "city_id">;
@@ -35,13 +37,43 @@ function Group({ legend, children }: { legend: string; children: React.ReactNode
   );
 }
 
+/** Type a name and add it as a removable chip. */
+function AddNames({ label, placeholder, names, onChange }: { label: string; placeholder: string; names: string[]; onChange: (names: string[]) => void }) {
+  const [text, setText] = useState("");
+  function add() {
+    const name = text.trim();
+    if (name && !names.some((n) => n.toLowerCase() === name.toLowerCase())) onChange([...names, name]);
+    setText("");
+  }
+  return (
+    <>
+      {names.map((n) => <Chip key={n} checked onChange={() => onChange(names.filter((x) => x !== n))}>{n} ✕</Chip>)}
+      <span className="flex w-full gap-2">
+        <input
+          className="input" aria-label={label} placeholder={placeholder} maxLength={100} value={text}
+          onChange={(e) => setText(e.target.value)} onBlur={add}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter") return;
+            e.preventDefault();
+            add();
+          }}
+        />
+        <button type="button" className="btn-quiet" onClick={add}>Add</button>
+      </span>
+    </>
+  );
+}
+
 function parseLocation(name: string) {
   const parts = name.split(" — ");
   if (parts.length === 2) return { district: parts[0], town: parts[1] };
   return { district: "Other Cities", town: name };
 }
 
-export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
+/** Present when showtimes come from Google through SerpApi. */
+export type Live = { keys: { id: string; label: string; left: number }[] };
+
+export function RuleForm({ cities, today, live }: { cities: City[]; today: string; live?: Live }) {
   const [district, setDistrict] = useState("");
   const [cityId, setCityId] = useState("");
   const [catalog, setCatalog] = useState<{ movies: Movie[]; theaters: Theater[] }>({ movies: [], theaters: [] });
@@ -88,6 +120,21 @@ export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
     });
   }
 
+  function locate() {
+    if (!navigator.geolocation) return setState({ error: "This browser can't share your location." });
+    setState({});
+    navigator.geolocation.getCurrentPosition(
+      // Rounded to about 1 km before it leaves the device.
+      ({ coords }) => set({ origin: { lat: Number(coords.latitude.toFixed(2)), lng: Number(coords.longitude.toFixed(2)) } }),
+      () => setState({ error: "Couldn't get your location. Allow it in your browser's site settings, then try again." }),
+      { timeout: 15_000, maximumAge: 600_000 },
+    );
+  }
+
+  const movieCount = Math.max(1, rule.movie_ids.length + rule.movie_titles.length);
+  const perDay = searchesPerDay(rule.poll_interval_minutes, rule.midnight_drop_mode) * movieCount;
+  const left = live?.keys.filter((k) => !rule.api_key_id || k.id === rule.api_key_id).reduce((n, k) => n + k.left, 0) ?? 0;
+
   function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!anyDate && !rule.target_dates.length) return setState({ error: "Choose at least one date, or any upcoming date." });
@@ -133,7 +180,13 @@ export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
                 {m.title}{m.status === "upcoming" && " · upcoming"}
               </Chip>
             ))}
-            {!catalog.movies.length && <p className="text-sm text-muted">{pending ? "Loading…" : "No movies listed."}</p>}
+            {!live && !catalog.movies.length && <p className="text-sm text-muted">{pending ? "Loading…" : "No movies listed."}</p>}
+            {live && (
+              <AddNames
+                label="Movie name" placeholder="Type a movie name, spelled as on Google"
+                names={rule.movie_titles} onChange={(movie_titles) => set({ movie_titles })}
+              />
+            )}
           </Group>
 
           <Group legend="Dates">
@@ -166,6 +219,11 @@ export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
             <Chip type="radio" name="mode" checked={rule.mode === "city_wide"} onChange={() => set({ mode: "city_wide" })}>
               Any theater in the city
             </Chip>
+            {live && (
+              <Chip type="radio" name="mode" checked={rule.mode === "nearest_theaters"} onChange={() => set({ mode: "nearest_theaters" })}>
+                Theaters near me
+              </Chip>
+            )}
           </Group>
           {rule.mode === "specific_theaters" && (
             <Group legend="Theaters">
@@ -174,15 +232,61 @@ export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
                   {t.name}{t.area && ` · ${t.area}`}
                 </Chip>
               ))}
-              {!catalog.theaters.length && <p className="text-sm text-muted">{pending ? "Loading…" : "No theaters listed."}</p>}
+              {!live && !catalog.theaters.length && <p className="text-sm text-muted">{pending ? "Loading…" : "No theaters listed."}</p>}
+              {live && (
+                <AddNames
+                  label="Theater name" placeholder="Or type part of a name, like PVR or Ragam"
+                  names={rule.theater_queries} onChange={(theater_queries) => set({ theater_queries })}
+                />
+              )}
+            </Group>
+          )}
+          {rule.mode === "nearest_theaters" && (
+            <Group legend="Within">
+              {RADII.map((km) => (
+                <Chip key={km} type="radio" name="radius" checked={rule.radius_km === km} onChange={() => set({ radius_km: km })}>{km} km</Chip>
+              ))}
+              <span className="flex w-full flex-wrap items-center gap-3">
+                <button type="button" className="btn-quiet" onClick={locate}>Use my current location</button>
+                <span className="text-sm text-muted">
+                  {rule.origin ? `Around ${rule.origin.lat}, ${rule.origin.lng}` : "Saved rounded to about 1 km."}
+                </span>
+              </span>
             </Group>
           )}
 
           <Group legend="Alert me when">
-            <Chip checked={rule.notify_on_open} onChange={() => set({ notify_on_open: !rule.notify_on_open })}>Booking opens</Chip>
+            <Chip checked={rule.notify_on_open} onChange={() => set({ notify_on_open: !rule.notify_on_open })}>{live ? "Showtimes appear" : "Booking opens"}</Chip>
             <Chip checked={rule.notify_on_new_show} onChange={() => set({ notify_on_new_show: !rule.notify_on_new_show })}>A showtime is added</Chip>
-            <Chip checked={rule.notify_on_status_change} onChange={() => set({ notify_on_status_change: !rule.notify_on_status_change })}>Availability changes</Chip>
+            {!live && (
+              <Chip checked={rule.notify_on_status_change} onChange={() => set({ notify_on_status_change: !rule.notify_on_status_change })}>Availability changes</Chip>
+            )}
           </Group>
+
+          <Group legend="Check every">
+            {INTERVALS.map((m) => (
+              <Chip key={m} type="radio" name="interval" checked={rule.poll_interval_minutes === m} onChange={() => set({ poll_interval_minutes: m })}>
+                {m} min
+              </Chip>
+            ))}
+            {live && (
+              <p className="w-full text-sm text-muted">
+                About {perDay} searches a day. {left > 0
+                  ? `Your ${left} remaining searches would last ${left < perDay ? "less than a day" : `about ${Math.floor(left / perDay)} ${Math.floor(left / perDay) === 1 ? "day" : "days"}`}, if nothing else uses them.`
+                  : "No API key with searches left. Add one in Settings."}{" "}
+                Checks slow to hourly once everything you chose has appeared.
+              </p>
+            )}
+          </Group>
+          {live && live.keys.length > 0 && (
+            <label className="block">
+              <span className="legend block">API key</span>
+              <select className="input" value={rule.api_key_id ?? ""} onChange={(e) => set({ api_key_id: e.target.value || null })}>
+                <option value="">Any active key</option>
+                {live.keys.map((k) => <option key={k.id} value={k.id}>Only {k.label} ({k.left} left)</option>)}
+              </select>
+            </label>
+          )}
 
           <Group legend="Send to">
             {CHANNELS.map((c) => (
@@ -211,7 +315,7 @@ export function RuleForm({ cities, today }: { cities: City[]; today: string }) {
               </Group>
               <Group legend="Overnight">
                 <Chip checked={rule.midnight_drop_mode} onChange={() => set({ midnight_drop_mode: !rule.midnight_drop_mode })}>
-                  Midnight drop: keep checking fast from 1:30 to 6:30 AM
+                  Midnight drop: keep this pace from 1:30 to 6:30 AM
                 </Chip>
               </Group>
             </div>

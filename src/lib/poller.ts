@@ -2,10 +2,12 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { isCoolingDown, startCooldown, upsertTheaters } from "./catalog";
 import { planAlerts, type PlannedAlert } from "./engine/alerts";
 import { diffShowtimes } from "./engine/diff";
+import { resolveRule, type ResolvedRule } from "./engine/match";
 import { dueTargets, type Target } from "./engine/schedule";
 import type { AlertPayload } from "./notify/message";
 import { drainOutbox, usableChannels, type Settings } from "./notify/send";
-import { ProviderBlockedError, type ShowtimeProvider } from "./providers/types";
+import { monthKey } from "./providers/keys";
+import { ProviderBlockedError, QuotaError, type ShowtimeProvider } from "./providers/types";
 import { fetchAll, must } from "./supabase/admin";
 import { formatTimestamp, localDate } from "./time";
 import type { BookingEvent, Channel, City, Movie, Snapshot, Theater, WatchRule } from "./types";
@@ -55,12 +57,23 @@ const loadShows = (db: SupabaseClient, rules: WatchRule[], now: Date) =>
     db.from("showtime_snapshots").select("*").in("movie_id", movieIds(rules))
       .gte("show_date", localDate(now)).order("id").range(a, b));
 
+/** Turn theater names and radiuses into the theaters known so far. */
+async function resolveRules(db: SupabaseClient, rules: WatchRule[]): Promise<ResolvedRule[]> {
+  const cityIds = rules.filter((r) => r.mode === "nearest_theaters" || r.theater_queries?.length).map((r) => r.city_id);
+  const theaters = cityIds.length
+    ? await fetchAll<Theater>((a, b) =>
+      db.from("theaters").select("*").in("city_id", [...new Set(cityIds)]).order("id").range(a, b))
+    : [];
+  return rules.map((r) => resolveRule(r, theaters));
+}
+
 async function fetchDue(
   db: SupabaseClient, provider: ShowtimeProvider, rules: WatchRule[], clock: () => Date,
   deadline: number, summary: PollSummary,
 ) {
   const now = clock();
-  const [shows, polled, movies, cities] = await Promise.all([
+  const [resolved, shows, polled, movies, cities] = await Promise.all([
+    resolveRules(db, rules),
     loadShows(db, rules, now),
     fetchAll<{ movie_id: string; show_date: string; last_polled_at: string }>((a, b) =>
       db.from("poll_targets").select("*").in("movie_id", movieIds(rules)).gte("show_date", localDate(now))
@@ -71,23 +84,42 @@ async function fetchDue(
   const lastPolled = new Map(polled.map((p) => [`${p.movie_id}|${p.show_date}`, p.last_polled_at]));
 
   let errorsInARow = 0;
-  for (const target of dueTargets(rules, shows.filter((s) => s.is_listed), lastPolled, now)) {
+  const failed = new Set<string>();
+  for (const target of dueTargets(resolved, shows.filter((s) => s.is_listed), lastPolled, now)) {
     if (Date.now() >= deadline) break; // the rest are more overdue next time, so they go first
     const movie = movies.find((m) => m.id === target.movieId);
     const city = cities.find((c) => c.id === target.cityId);
-    if (!movie || !city || movie.city_id !== city.id) continue;
+    if (!movie || !city || movie.city_id !== city.id || failed.has(movie.id)) continue;
+    let note: string | null = null;
     try {
-      const incoming = await provider.getShowtimes({ cityId: city.external_id, movieId: movie.external_id, date: target.date });
+      const incoming = await provider.getShowtimes({
+        cityId: city.external_id, movieId: movie.external_id, title: movie.title, date: target.date,
+        keyIds: target.keyIds, onNote: (text) => { note = text; },
+      });
       summary.events += await store(db, target, incoming, shows, !lastPolled.has(`${target.movieId}|${target.date}`), clock());
+      if (provider.freeform) {
+        await must(db.from("poll_targets").update({ note }).eq("movie_id", target.movieId).eq("show_date", target.date));
+      }
       summary.checked++;
       errorsInARow = 0;
     } catch (e) {
       const error = e instanceof Error ? e : new Error(String(e));
       summary.errors.push(`${movie.title} ${target.date}: ${error.message}`);
+      failed.add(movie.id); // its other dates would most likely fail the same way
+      if (error instanceof QuotaError) {
+        // Nothing was requested, so there is no source to back off from. Say so once a month per key.
+        const affected = rules.filter((r) => r.movie_ids.includes(movie.id));
+        await queueNotice(db, provider, affected, `quota:${monthKey(now)}:${error.keyIds?.join(",") ?? "all"}`,
+          `${error.message}, so its showtimes are not being checked. Add or switch keys in Settings, or wait for the monthly reset.`);
+        continue;
+      }
       if (error instanceof ProviderBlockedError || ++errorsInARow >= ERRORS_BEFORE_COOLDOWN) {
         summary.paused = true;
         const { until, isNew } = await startCooldown(db, provider.name, error, clock());
-        if (isNew) await queuePauseNotice(db, provider, rules, until);
+        if (isNew) {
+          await queueNotice(db, provider, rules, `pause:${provider.name}:${until.toISOString()}`,
+            `The showtime source refused or failed our requests. Checks resume around ${formatTimestamp(until.toISOString())}. Until then, check the booking site yourself for anything urgent.`);
+        }
         return;
       }
     }
@@ -130,7 +162,8 @@ async function loadChannels(db: SupabaseClient, userIds: string[]) {
 
 async function queueAlerts(db: SupabaseClient, provider: ShowtimeProvider, rules: WatchRule[], now: Date, summary: PollSummary) {
   const ruleIds = rules.map((r) => r.id);
-  const [shows, events, claims, channels] = await Promise.all([
+  const [resolved, shows, events, claims, channels] = await Promise.all([
+    resolveRules(db, rules), // again, as this run may have found new theaters
     loadShows(db, rules, now),
     fetchAll<BookingEvent>((a, b) =>
       db.from("opening_events").select("*").in("movie_id", movieIds(rules))
@@ -142,7 +175,7 @@ async function queueAlerts(db: SupabaseClient, provider: ShowtimeProvider, rules
   // Without a working channel nothing is claimed, so the alert still goes out once one is set up.
   const channelsFor = (r: WatchRule): Channel[] => (channels.get(r.user_id) ?? []).filter((c) => r.channels[c]);
   const alerts = planAlerts(
-    rules.filter((r) => channelsFor(r).length), shows, events, new Set(claims.map((c) => c.key)), now,
+    resolved.filter((r) => channelsFor(r).length), shows, events, new Set(claims.map((c) => c.key)), now,
   );
   if (!alerts.length) return;
 
@@ -181,19 +214,17 @@ function buildPayload(
   };
 }
 
-async function queuePauseNotice(db: SupabaseClient, provider: ShowtimeProvider, rules: WatchRule[], until: Date) {
+/** Tell the owners of these rules that checks have stopped, once per key. */
+async function queueNotice(db: SupabaseClient, provider: ShowtimeProvider, rules: WatchRule[], key: string, note: string) {
   const userIds = [...new Set(rules.map((r) => r.user_id))];
   const channels = await loadChannels(db, userIds);
   for (const userId of userIds) {
     const usable = channels.get(userId) ?? [];
     if (!usable.length) continue;
-    const payload: AlertPayload = {
-      kind: "paused", demo: provider.isDemo,
-      note: `The showtime source refused or failed our requests. Checks resume around ${formatTimestamp(until.toISOString())}. Until then, check the booking site yourself for anything urgent.`,
-    };
+    const payload: AlertPayload = { kind: "paused", demo: provider.isDemo, note };
     await must(db.rpc("enqueue_alert", {
       p_user_id: userId, p_rule_id: null, p_event_id: null,
-      p_keys: [`pause:${provider.name}:${until.toISOString()}:${userId}`], p_channels: usable, p_payload: payload,
+      p_keys: [`${key}:${userId}`], p_channels: usable, p_payload: payload,
     }));
   }
 }

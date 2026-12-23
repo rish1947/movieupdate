@@ -5,7 +5,7 @@ import { must } from "./supabase/admin";
 
 const STALE_MS = 6 * 3_600_000;
 
-const slugify = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "item";
+export const slugify = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "item";
 
 export async function isCoolingDown(db: SupabaseClient, provider: string, now: Date) {
   const state = await must<{ cooldown_until: string | null } | null>(
@@ -33,7 +33,10 @@ export async function upsertTheaters(db: SupabaseClient, cityId: string, theater
   if (!unique.length) return new Map<string, string>();
   const rows = await must<{ id: string; external_id: string }[]>(
     db.from("theaters").upsert(
-      unique.map((t) => ({ city_id: cityId, external_id: t.id, name: t.name, area: t.area ?? null })),
+      unique.map((t) => ({
+        city_id: cityId, external_id: t.id, name: t.name, area: t.area ?? null,
+        ...(t.distanceKm === undefined ? {} : { distance_km: t.distanceKm }),
+      })),
       { onConflict: "city_id,external_id" },
     ).select("id, external_id"),
   );

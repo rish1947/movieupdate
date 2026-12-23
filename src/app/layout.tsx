@@ -5,6 +5,9 @@ import "./globals.css";
 
 const geist = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
 
+// Pages show live data and read no cookies, so without this they would be frozen at build time.
+export const dynamic = "force-dynamic";
+
 export const metadata: Metadata = {
   title: { default: "Movie Booking Alerts", template: "%s · Movie Booking Alerts" },
   description: "Know the moment advance booking opens for your movie, date and theater.",

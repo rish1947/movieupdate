@@ -2,13 +2,16 @@
 
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { syncCity } from "@/lib/catalog";
+import { slugify, syncCity } from "@/lib/catalog";
+import { syncKey } from "@/lib/heartbeat";
 import { deliver, telegram, usableChannels, type Settings } from "@/lib/notify/send";
 import { getProvider } from "@/lib/providers";
+import { monthKey, type ApiKeyRow } from "@/lib/providers/keys";
+import { checkAccount, NO_ENV_KEY } from "@/lib/providers/serpapi";
 import { adminClient, must } from "@/lib/supabase/admin";
 import { requireUser } from "@/lib/supabase/server";
 import { localDate } from "@/lib/time";
-import { FORMATS, TIME_SLOTS, type Movie, type Theater } from "@/lib/types";
+import { FORMATS, INTERVALS, TIME_SLOTS, type Movie, type Theater } from "@/lib/types";
 
 export type FormState = { ok?: string; error?: string };
 
@@ -37,9 +40,17 @@ export async function loadCity(cityId: string): Promise<{ movies: Movie[]; theat
 
 const ruleSchema = z.object({
   city_id: z.uuid(),
-  mode: z.enum(["specific_theaters", "city_wide"]),
-  movie_ids: z.array(z.uuid()).min(1, "Choose at least one movie.").max(20, "Choose at most 20 movies."),
+  mode: z.enum(["specific_theaters", "city_wide", "nearest_theaters"]),
+  movie_ids: z.array(z.uuid()),
+  /** Movies typed in by name, for sources without a catalog. */
+  movie_titles: z.array(z.string().trim().min(2, "Movie names need at least 2 characters.").max(100, "That movie name is too long.")),
   theater_ids: z.array(z.uuid()).max(50, "Choose at most 50 theaters."),
+  theater_queries: z.array(z.string().trim().max(60).refine((q) => /[\p{L}\p{N}].*[\p{L}\p{N}]/u.test(q), "Theater names need at least 2 letters."))
+    .max(10, "Type at most 10 theater names."),
+  origin: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).nullable(),
+  radius_km: z.number().int().min(1).max(100),
+  poll_interval_minutes: z.literal([...INTERVALS]),
+  api_key_id: z.uuid().nullable(),
   target_dates: z.array(z.iso.date()).max(31, "Choose at most 31 dates."),
   preferred_time_slots: z.array(z.enum(TIME_SLOTS)),
   preferred_formats: z.array(z.enum(FORMATS)),
@@ -48,18 +59,50 @@ const ruleSchema = z.object({
   notify_on_status_change: z.boolean(),
   midnight_drop_mode: z.boolean(),
   channels: z.object({ push: z.boolean(), telegram: z.boolean(), email: z.boolean() }),
-}).refine((r) => r.mode === "city_wide" || r.theater_ids.length > 0, "Choose at least one theater, or watch the whole city.")
+}).refine((r) => r.movie_ids.length + r.movie_titles.length > 0, "Choose at least one movie.")
+  .refine((r) => r.movie_ids.length + r.movie_titles.length <= 20, "Choose at most 20 movies.")
+  .refine((r) => r.mode !== "specific_theaters" || r.theater_ids.length + r.theater_queries.length > 0, "Choose at least one theater, or watch the whole city.")
+  .refine((r) => r.mode !== "nearest_theaters" || r.origin, "Share your location first, or pick another option.")
   .refine((r) => r.notify_on_open || r.notify_on_new_show || r.notify_on_status_change, "Choose at least one thing to be alerted about.")
   .refine((r) => Object.values(r.channels).some(Boolean), "Choose at least one way to be alerted.")
   .refine((r) => r.target_dates.every((d) => d >= localDate(new Date())), "Remove dates that have already passed.");
 export type RuleInput = z.infer<typeof ruleSchema>;
 
+/** Movies typed in by name. The same name in the same place is the same movie. */
+async function saveTitles(cityId: string, titles: string[]) {
+  const unique = [...new Map(titles.map((t) => [slugify(t), t.replace(/\s+/g, " ")])).entries()];
+  if (!unique.length) return [];
+  const rows = await must<{ id: string }[]>(adminClient().from("movies").upsert(
+    unique.map(([slug, title]) => ({
+      city_id: cityId, external_id: slug, slug, title, status: "now_showing", updated_at: new Date().toISOString(),
+    })),
+    { onConflict: "city_id,external_id" },
+  ).select("id"));
+  return rows.map((r) => r.id);
+}
+
+/** A place searched by coordinates, rounded to about 1 km: close enough for theaters, and no exact address is kept. */
+async function nearMe(origin: { lat: number; lng: number }, townId: string) {
+  const db = adminClient();
+  const [lat, lng] = [origin.lat.toFixed(2), origin.lng.toFixed(2)];
+  const town = await must<{ name: string; provider: string }>(db.from("cities").select("name, provider").eq("id", townId).single());
+  const row = await must<{ id: string }>(db.from("cities").upsert({
+    provider: town.provider, external_id: `gps:${lat},${lng}`, name: `Near me, ${town.name.split(" — ").at(-1)}`,
+    slug: slugify(`near ${lat} ${lng}`), lat: Number(lat), lng: Number(lng),
+  }, { onConflict: "provider,external_id" }).select("id").single());
+  return row.id;
+}
+
 export async function createRule(input: RuleInput): Promise<FormState> {
   const { supabase, user } = await requireUser();
   const parsed = ruleSchema.safeParse(input);
   if (!parsed.success) return { error: parsed.error.issues[0].message };
-  const r = parsed.data;
-  if (r.mode === "city_wide") r.theater_ids = [];
+  const { movie_titles, origin, ...r } = parsed.data;
+  if (r.mode !== "specific_theaters") r.theater_ids = r.theater_queries = [];
+  const provider = getProvider();
+  if (!provider.freeform && (movie_titles.length || r.theater_queries.length || r.mode === "nearest_theaters" || r.api_key_id)) {
+    return { error: "This showtime source doesn't support that. Reload the page." };
+  }
   try {
     const inCity = async (table: "movies" | "theaters", ids: string[]) =>
       !ids.length || (await must<{ id: string }[]>(supabase.from(table).select("id").eq("city_id", r.city_id).in("id", ids)))
@@ -67,12 +110,25 @@ export async function createRule(input: RuleInput): Promise<FormState> {
     if (!(await inCity("movies", r.movie_ids)) || !(await inCity("theaters", r.theater_ids))) {
       return { error: "Some choices are no longer listed in this city. Pick the city again." };
     }
+    if (r.api_key_id) {
+      const key = await must<unknown[]>(supabase.from("api_keys").select("id").eq("id", r.api_key_id).eq("user_id", user.id));
+      if (!key.length) return { error: "That API key was deleted. Choose another." };
+    }
+    if (r.mode === "nearest_theaters" && origin) {
+      // Distances depend on where you stand, so each location is a place of its own with its own copy of the movies.
+      const chosen = r.movie_ids.length
+        ? await must<{ title: string }[]>(supabase.from("movies").select("title").in("id", r.movie_ids)) : [];
+      movie_titles.push(...chosen.map((m) => m.title));
+      r.movie_ids = [];
+      r.city_id = await nearMe(origin, r.city_id);
+    }
+    r.movie_ids = [...new Set([...r.movie_ids, ...(await saveTitles(r.city_id, movie_titles))])];
     await must(supabase.from("watch_rules").insert({ ...r, user_id: user.id, target_dates: [...new Set(r.target_dates)].sort() }));
   } catch (e) {
     return failure(e, "Could not save the alert. Try again.");
   }
   revalidatePath("/");
-  return { ok: "Alert saved. The first check runs within a couple of minutes." };
+  return { ok: "Alert saved. The first check runs within about 5 minutes." };
 }
 
 export async function setRuleActive(id: string, active: boolean) {
@@ -85,6 +141,66 @@ export async function deleteRule(id: string) {
   const { supabase, user } = await requireUser();
   await must(supabase.from("watch_rules").delete().eq("id", id).eq("user_id", user.id));
   revalidatePath("/");
+}
+
+// ---------------------------------------------------------------- showtime API keys
+// Keys go in, and only masked previews ever come back out.
+const keySchema = z.object({
+  label: z.string().trim().min(1, "Give the key a name.").max(60),
+  secret: z.string().trim().regex(/^[A-Za-z0-9]{32,128}$/, "That doesn't look like a SerpApi key."),
+  monthly_limit: z.number().int("Use a whole number for the limit.").min(1, "The limit must be at least 1.").max(1_000_000),
+});
+
+export async function addApiKey(input: z.infer<typeof keySchema>): Promise<FormState> {
+  const { user } = await requireUser();
+  const parsed = keySchema.safeParse(input);
+  if (!parsed.success) return { error: parsed.error.issues[0].message };
+  const { label, secret, monthly_limit } = parsed.data;
+  const db = adminClient();
+  try {
+    const existing = await must<unknown[]>(db.from("api_keys").select("id").eq("api_key", secret));
+    if (existing.length) return { error: "That key is already added." };
+    const account = await checkAccount(secret);
+    if (!account.valid) return { error: "SerpApi rejected that key. Copy it again from your SerpApi dashboard." };
+    await must(db.from("api_keys").insert({
+      user_id: user.id, label, api_key: secret, monthly_limit, used_this_month: account.used,
+      month_key: monthKey(new Date()), status: account.left > 0 ? "ok" : "exhausted",
+    }));
+    // If checks were paused only for want of a key, start again now.
+    await must(db.from("provider_state").update({ cooldown_until: null, consecutive_failures: 0, last_error: null })
+      .eq("provider", "serpapi").eq("last_error", NO_ENV_KEY));
+    revalidatePath("/settings");
+    return { ok: `Key added. SerpApi says it has ${account.left} searches left.` };
+  } catch (e) {
+    return failure(e, "Could not check or save the key. Try again.");
+  }
+}
+
+export async function testApiKey(id: string): Promise<FormState> {
+  const { user } = await requireUser();
+  const db = adminClient();
+  try {
+    const key = await must<ApiKeyRow>(db.from("api_keys").select("*").eq("id", id).eq("user_id", user.id).single());
+    const account = await syncKey(db, key, new Date());
+    revalidatePath("/settings");
+    return account.valid
+      ? { ok: `Working. SerpApi says it has ${account.left} searches left.` }
+      : { error: "SerpApi rejected this key." };
+  } catch (e) {
+    return failure(e, "Could not check the key. Try again.");
+  }
+}
+
+export async function setApiKeyActive(id: string, active: boolean) {
+  const { user } = await requireUser();
+  await must(adminClient().from("api_keys").update({ is_active: active }).eq("id", id).eq("user_id", user.id));
+  revalidatePath("/settings");
+}
+
+export async function deleteApiKey(id: string) {
+  const { user } = await requireUser();
+  await must(adminClient().from("api_keys").delete().eq("id", id).eq("user_id", user.id));
+  revalidatePath("/settings");
 }
 
 // ---------------------------------------------------------------- notification settings
