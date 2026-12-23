@@ -1,4 +1,4 @@
-import { deleteRule, setRuleActive } from "@/app/actions";
+import { RuleActions } from "@/components/rule-actions";
 import { RuleForm } from "@/components/rule-form";
 import { syncCities, syncCity } from "@/lib/catalog";
 import { getProvider } from "@/lib/providers";
@@ -102,14 +102,7 @@ export default async function Watchlist() {
                     {[...r.preferred_formats, ...r.preferred_time_slots, ...(r.midnight_drop_mode ? ["midnight drop"] : [])].join(", ")}
                   </p>
                 )}
-                <div className="mt-3 flex gap-2">
-                  {!expired && !otherSource && (
-                    <form action={setRuleActive.bind(null, r.id, !r.is_active)}>
-                      <button className="btn-quiet">{r.is_active ? "Pause" : "Resume"}</button>
-                    </form>
-                  )}
-                  <form action={deleteRule.bind(null, r.id)}><button className="btn-quiet">Delete</button></form>
-                </div>
+                <RuleActions id={r.id} isActive={r.is_active} canToggle={!expired && !otherSource} />
               </li>
             );
           })}
