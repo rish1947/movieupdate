@@ -1,18 +1,14 @@
 import type { User } from "@supabase/supabase-js";
-import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
-import { ACCESS_COOKIE, isValidCookie } from "../access";
 import { adminClient, must } from "./admin";
 
 const OWNER_EMAIL = "owner@moviestatus.local";
 let cachedOwner: User | null = null;
 
 /**
- * The gate for every page and action. The site has one owner and no accounts: a device that has
- * opened the private link acts as the owner, through the admin client. Everyone else is turned away.
+ * Public single-workspace mode: no sign-in or access key required.
+ * Uses the pinned owner record in auth.users via the server admin client.
  */
 export async function requireUser() {
-  if (!isValidCookie((await cookies()).get(ACCESS_COOKIE)?.value)) redirect("/login");
   const supabase = adminClient();
   cachedOwner ??= await findOrCreateOwner(supabase);
   return { supabase, user: cachedOwner };

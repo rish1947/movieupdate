@@ -7,7 +7,6 @@ const LINKS = [["/", "Watchlist"], ["/tracker", "Tracker"], ["/settings", "Setti
 
 export function Nav() {
   const path = usePathname();
-  if (path === "/login") return null;
   return (
     <header className="border-b border-line bg-card">
       <nav className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-1 px-4 py-2">
