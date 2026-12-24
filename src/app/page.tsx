@@ -96,7 +96,11 @@ export default async function Watchlist() {
                     : r.mode === "nearest_theaters" ? `${r.cities.name}, within ${r.radius_km} km`
                       : `${[...(r.theater_ids.length ? [list(r.theater_ids)] : []), ...r.theater_queries.map((q) => `“${q}”`)].join(", ")}, ${r.cities.name}`}
                 </p>
-                <p className="text-sm text-muted">Every {r.poll_interval_minutes} min{r.api_key_id && `, using ${keys.find((k) => k.id === r.api_key_id)?.label ?? "one API key"} only`}</p>
+                <p className="text-sm text-muted">
+                  Every {r.poll_interval_minutes} min
+                  {(r.repeat_count ?? 1) > 1 && ` · Notify ${r.repeat_count}× every ${r.repeat_interval_minutes ?? 2} min`}
+                  {r.api_key_id && `, using ${keys.find((k) => k.id === r.api_key_id)?.label ?? "one API key"} only`}
+                </p>
                 {(r.preferred_formats.length > 0 || r.preferred_time_slots.length > 0 || r.midnight_drop_mode) && (
                   <p className="text-sm text-muted">
                     {[...r.preferred_formats, ...r.preferred_time_slots, ...(r.midnight_drop_mode ? ["midnight drop"] : [])].join(", ")}

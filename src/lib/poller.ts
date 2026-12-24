@@ -187,12 +187,41 @@ async function queueAlerts(db: SupabaseClient, provider: ShowtimeProvider, rules
   ]);
   for (const alert of alerts) {
     const event = events.find((e) => e.id === alert.eventId);
+    const ruleChannels = channelsFor(alert.rule);
+    const repeatCount = Math.max(1, Math.min(20, alert.rule.repeat_count ?? 1));
+    const repeatGapMin = Math.max(1, Math.min(60, alert.rule.repeat_interval_minutes ?? 2));
+    const basePayload = buildPayload(alert, event, provider.isDemo, movies, cities, theaters);
+    const firstPayload = repeatCount > 1
+      ? { ...basePayload, note: basePayload.note ? `${basePayload.note} (Alert 1/${repeatCount})` : `Alert 1 of ${repeatCount}` }
+      : basePayload;
     const queued = await must<boolean>(db.rpc("enqueue_alert", {
       p_user_id: alert.rule.user_id, p_rule_id: alert.rule.id, p_event_id: alert.eventId,
-      p_keys: alert.keys, p_channels: channelsFor(alert.rule),
-      p_payload: buildPayload(alert, event, provider.isDemo, movies, cities, theaters),
+      p_keys: alert.keys, p_channels: ruleChannels,
+      p_payload: firstPayload,
     }));
-    if (queued) summary.alerts++;
+    if (queued) {
+      summary.alerts++;
+      if (repeatCount > 1) {
+        const extraRows = [];
+        for (let i = 1; i < repeatCount; i++) {
+          const sendAfter = new Date(now.getTime() + i * repeatGapMin * 60_000).toISOString();
+          const note = basePayload.note
+            ? `${basePayload.note} (Reminder ${i + 1}/${repeatCount})`
+            : `Reminder ${i + 1} of ${repeatCount}`;
+          for (const channel of ruleChannels) {
+            extraRows.push({
+              user_id: alert.rule.user_id,
+              watch_rule_id: alert.rule.id,
+              event_id: alert.eventId,
+              channel,
+              payload: { ...basePayload, note },
+              send_after: sendAfter,
+            });
+          }
+        }
+        if (extraRows.length) await must(db.from("notification_logs").insert(extraRows));
+      }
+    }
   }
 }
 

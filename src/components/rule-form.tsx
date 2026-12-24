@@ -26,6 +26,8 @@ function makeEmpty(today: string): Omit<RuleInput, "city_id"> {
     origin: null,
     radius_km: 15,
     poll_interval_minutes: 15,
+    repeat_count: 1,
+    repeat_interval_minutes: 2,
     api_key_id: null,
     target_dates: [today],
     preferred_time_slots: [],
@@ -389,6 +391,64 @@ export function RuleForm({
               </Chip>
             ))}
           </Group>
+
+          <fieldset className="space-y-3">
+            <legend className="legend">Repeat notification</legend>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <span className="block text-sm text-muted">How many times</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {[1, 3, 5, 10].map((n) => (
+                    <Chip key={n} type="radio" name="repeat_count" checked={rule.repeat_count === n} onChange={() => set({ repeat_count: n })}>
+                      {n === 1 ? "1× (Once)" : `${n}×`}
+                    </Chip>
+                  ))}
+                  <input
+                    className="input !w-20"
+                    type="number"
+                    min={1}
+                    max={20}
+                    aria-label="Custom repeat count"
+                    value={rule.repeat_count}
+                    onChange={(e) => {
+                      const v = Math.max(1, Math.min(20, Number(e.target.value) || 1));
+                      set({ repeat_count: v });
+                    }}
+                  />
+                </div>
+              </div>
+
+              {rule.repeat_count > 1 && (
+                <div className="space-y-2">
+                  <span className="block text-sm text-muted">Repeat interval (minutes)</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[2, 5, 10, 15].map((m) => (
+                      <Chip key={m} type="radio" name="repeat_interval" checked={rule.repeat_interval_minutes === m} onChange={() => set({ repeat_interval_minutes: m })}>
+                        {m} min
+                      </Chip>
+                    ))}
+                    <input
+                      className="input !w-20"
+                      type="number"
+                      min={1}
+                      max={60}
+                      aria-label="Custom repeat interval in minutes"
+                      value={rule.repeat_interval_minutes}
+                      onChange={(e) => {
+                        const v = Math.max(1, Math.min(60, Number(e.target.value) || 1));
+                        set({ repeat_interval_minutes: v });
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+            {rule.repeat_count > 1 && (
+              <p className="text-xs text-muted">
+                When booking opens, you&apos;ll get {rule.repeat_count} notifications, every {rule.repeat_interval_minutes} min (pausing or deleting the alert stops remaining notifications).
+              </p>
+            )}
+          </fieldset>
 
           <details>
             <summary className="cursor-pointer font-medium">Time, format and overnight options</summary>

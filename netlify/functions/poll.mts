@@ -8,5 +8,6 @@ export default async () => {
   console.log(JSON.stringify(summary));
 };
 
-// The scheduler ticks every 5 minutes; many ticks find nothing due and exit without a request.
-export const config: Config = { schedule: "*/5 * * * *" };
+// The scheduler ticks every 2 minutes so 2-minute repeat notifications fire on time;
+// SerpApi is only called when a rule's own check interval (5/15/30/60 min) is due.
+export const config: Config = { schedule: "*/2 * * * *" };

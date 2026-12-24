@@ -32,6 +32,8 @@ export type WatchRule = {
   theater_queries: string[];
   radius_km: number;
   poll_interval_minutes: number;
+  repeat_count?: number;
+  repeat_interval_minutes?: number;
   /** Null means any active key. */
   api_key_id: string | null;
   target_dates: string[];

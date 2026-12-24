@@ -63,6 +63,8 @@ const ruleSchema = z.object({
   origin: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).nullable(),
   radius_km: z.number().int().min(1).max(100),
   poll_interval_minutes: z.literal([...INTERVALS]),
+  repeat_count: z.number().int().min(1, "Repeat count must be between 1 and 20.").max(20, "Repeat count must be at most 20."),
+  repeat_interval_minutes: z.number().int().min(1, "Repeat interval must be at least 1 minute.").max(60, "Repeat interval must be at most 60 minutes."),
   api_key_id: z.uuid().nullable(),
   target_dates: z.array(z.iso.date()).max(31, "Choose at most 31 dates."),
   preferred_time_slots: z.array(z.enum(TIME_SLOTS)),
@@ -147,11 +149,15 @@ export async function createRule(input: RuleInput): Promise<FormState> {
 export async function setRuleActive(id: string, active: boolean) {
   const { supabase, user } = await requireUser();
   await must(supabase.from("watch_rules").update({ is_active: active }).eq("id", id).eq("user_id", user.id));
+  if (!active) {
+    await must(adminClient().from("notification_logs").delete().eq("watch_rule_id", id).eq("status", "pending"));
+  }
   revalidatePath("/");
 }
 
 export async function deleteRule(id: string) {
   const { supabase, user } = await requireUser();
+  await must(adminClient().from("notification_logs").delete().eq("watch_rule_id", id).eq("status", "pending"));
   await must(supabase.from("watch_rules").delete().eq("id", id).eq("user_id", user.id));
   revalidatePath("/");
 }

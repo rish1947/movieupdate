@@ -105,7 +105,8 @@ export async function drainOutbox(db: SupabaseClient, deadline: number) {
     id: string; user_id: string; channel: Channel; payload: AlertPayload; attempts: number;
   }[]>(
     db.from("notification_logs").select("id, user_id, channel, payload, attempts")
-      .eq("status", "pending").order("created_at").order("id").limit(100),
+      .eq("status", "pending").lte("send_after", new Date().toISOString())
+      .order("send_after").order("id").limit(100),
   );
   if (!logs.length) return counts;
   const settings = await must<Settings[]>(
