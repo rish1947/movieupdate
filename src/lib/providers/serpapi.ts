@@ -94,7 +94,7 @@ export function parseShowtimes(body: Response_, today: string) {
     for (const t of entry.theaters) {
       for (const showing of t.showing ?? []) {
         const type = showing.type?.trim() ?? "";
-        const format = /^standard$/i.test(type) ? "2D" : type;
+        const format = !type || /^standard$/i.test(type) ? "2D" : type;
         for (const time of parseTimes(showing.time)) {
           shows.push({
             id: `${time}-${slug(format)}`,

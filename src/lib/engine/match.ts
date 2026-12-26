@@ -17,6 +17,21 @@ export type ResolvedRule = WatchRule & {
 };
 
 const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+const coreWords = (s: string) =>
+  s.toLowerCase()
+    .replace(/\b(4k|2k|3d|rgb|dolby|atmos|dts|laser|imax|cinemas?|theatres?|theaters?|cineplex|multiplex|miniplex|screen|payyanur|payyannur|kannur|thrissur|kochi)\b/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, "")
+    .trim();
+
+function theaterNameMatches(a: string, b: string) {
+  const pa = plain(a);
+  const pb = plain(b);
+  if (!pa || !pb) return false;
+  if (pa.includes(pb) || pb.includes(pa)) return true;
+  const ca = coreWords(a);
+  const cb = coreWords(b);
+  return ca.length >= 4 && cb.length >= 4 && (ca.includes(cb) || cb.includes(ca));
+}
 
 export function resolveRule(rule: WatchRule, theaters: Theater[]): ResolvedRule {
   if (rule.mode === "city_wide") return rule;
@@ -26,10 +41,17 @@ export function resolveRule(rule: WatchRule, theaters: Theater[]): ResolvedRule 
     const near = local.filter((t) => t.distance_km == null || t.distance_km <= rule.radius_km);
     return { ...rule, theater_ids: near.map((t) => t.id), wanted: [[]] };
   }
+  const byId = new Map(local.map((t) => [t.id, t]));
+  const expandedIds = rule.theater_ids.map((id) => {
+    const picked = byId.get(id);
+    if (!picked) return [id];
+    const siblings = local.filter((t) => t.id === id || theaterNameMatches(picked.name, t.name)).map((t) => t.id);
+    return siblings.length ? siblings : [id];
+  });
   const named = (rule.theater_queries ?? []).map((q) => local.filter((t) => plain(t.name).includes(plain(q))).map((t) => t.id));
   return {
-    ...rule, theater_ids: [...new Set([...rule.theater_ids, ...named.flat()])],
-    wanted: [...rule.theater_ids.map((id) => [id]), ...named],
+    ...rule, theater_ids: [...new Set([...expandedIds.flat(), ...named.flat()])],
+    wanted: [...expandedIds, ...named],
   };
 }
 
@@ -48,6 +70,6 @@ export function ruleMatches(rule: WatchRule, show: Snapshot): boolean {
     (rule.mode === "city_wide" || rule.theater_ids.includes(show.theater_id)) &&
     (rule.preferred_time_slots.length === 0 || rule.preferred_time_slots.includes(timeSlot(show.show_time))) &&
     (rule.preferred_formats.length === 0 ||
-      rule.preferred_formats.some((f) => show.format.toUpperCase().includes(f)))
+      rule.preferred_formats.some((f) => (show.format.trim() || "2D").toUpperCase().includes(f)))
   );
 }
