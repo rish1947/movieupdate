@@ -27,10 +27,35 @@ function todayIso() {
   return `${y}-${m}-${d}`;
 }
 
+function normalizeBaseUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl.trim());
+    const parts = u.pathname.split("/").filter(Boolean);
+    const moviesIdx = parts.indexOf("movies");
+    if (moviesIdx >= 0) {
+      const city = parts[moviesIdx + 1];
+      const slug = parts[moviesIdx + 2];
+      const btIdx = parts.indexOf("buytickets");
+      if (btIdx >= 0 && parts[btIdx + 1]) {
+        return `https://in.bookmyshow.com/movies/${city}/${slug}/buytickets/${parts[btIdx + 1]}`;
+      }
+      // Movie detail page: /movies/<city>/<slug>/<ETcode>
+      const maybeCode = parts[moviesIdx + 3] || parts[parts.length - 1];
+      if (city && slug && /^ET\d+$/i.test(maybeCode || "")) {
+        return `https://in.bookmyshow.com/movies/${city}/${slug}/buytickets/${maybeCode}`;
+      }
+    }
+    return rawUrl.trim();
+  } catch {
+    return String(rawUrl || "").trim();
+  }
+}
+
 function buildDateUrl(baseUrl, dateIso) {
+  const normalized = normalizeBaseUrl(baseUrl);
   const ymd = dateIso.replaceAll("-", "");
   try {
-    const u = new URL(baseUrl);
+    const u = new URL(normalized);
     if (/\/buytickets\/[^/]+\/\d{8}/i.test(u.pathname)) {
       u.pathname = u.pathname.replace(/(\/buytickets\/[^/]+\/)\d{8}/i, `$1${ymd}`);
       return u.toString();
@@ -39,9 +64,9 @@ function buildDateUrl(baseUrl, dateIso) {
       u.pathname = `${u.pathname.replace(/\/$/, "")}/${ymd}`;
       return u.toString();
     }
-    return baseUrl;
+    return normalized;
   } catch {
-    return baseUrl;
+    return normalized;
   }
 }
 
@@ -567,13 +592,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse(await loadState());
         return;
       }
+      case "INSPECT_URL": {
+        const base = normalizeBaseUrl(msg.url);
+        const date = msg.date || todayIso();
+        const targetUrl = buildDateUrl(base, date);
+        const parsed = await loadAndParseBookMyShow(targetUrl, null);
+        sendResponse({ ...parsed, baseUrl: base });
+        return;
+      }
       case "ADD_WATCH": {
         const { watches } = await loadState();
         const watch = {
           id: crypto.randomUUID(),
           movie: String(msg.watch.movie || "").trim(),
           city: String(msg.watch.city || "").trim(),
-          baseUrl: String(msg.watch.baseUrl || "").trim(),
+          baseUrl: normalizeBaseUrl(msg.watch.baseUrl || ""),
           date: String(msg.watch.date || todayIso()),
           theaterMode: msg.watch.theaterMode === "any" ? "any" : "specific",
           theaters: Array.isArray(msg.watch.theaters) ? msg.watch.theaters : [],

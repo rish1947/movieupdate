@@ -183,11 +183,112 @@ function addTypedTheater() {
   renderTheaterChips();
 }
 
+let lastLoadedUrl = "";
+let urlLoadTimer = null;
+
+function titleCase(slug) {
+  return decodeURIComponent(slug || "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+}
+
+function quickParseBmsUrl(raw) {
+  try {
+    const u = new URL(raw.trim());
+    if (!u.hostname.endsWith("bookmyshow.com")) return null;
+    const parts = u.pathname.split("/").filter(Boolean);
+    const moviesIdx = parts.indexOf("movies");
+    if (moviesIdx < 0) return null;
+    const citySlug = parts[moviesIdx + 1] || "";
+    const movieSlug = parts[moviesIdx + 2] || "";
+    const btIdx = parts.indexOf("buytickets");
+    let eventCode = "";
+    let urlDate = null;
+    if (btIdx >= 0) {
+      eventCode = parts[btIdx + 1] || "";
+      const maybeDate = parts[btIdx + 2] || "";
+      if (/^\d{8}$/.test(maybeDate)) {
+        urlDate = `${maybeDate.slice(0, 4)}-${maybeDate.slice(4, 6)}-${maybeDate.slice(6, 8)}`;
+      }
+    } else {
+      const maybeCode = parts[moviesIdx + 3] || parts[parts.length - 1] || "";
+      if (/^ET\d+$/i.test(maybeCode)) eventCode = maybeCode;
+    }
+    const baseUrl =
+      citySlug && movieSlug && eventCode
+        ? `https://in.bookmyshow.com/movies/${citySlug}/${movieSlug}/buytickets/${eventCode}`
+        : raw.trim();
+    return {
+      movie: titleCase(movieSlug),
+      city: titleCase(citySlug),
+      eventCode,
+      urlDate,
+      baseUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function autoLoadFromUrl(rawUrl, force = false) {
+  const info = quickParseBmsUrl(rawUrl);
+  if (!info) return;
+
+  // Instant 0ms fill of Movie, City, Date, and normalized buytickets URL
+  if (info.movie) $("fMovie").value = info.movie;
+  if (info.city) $("fCity").value = info.city;
+  if (info.urlDate && info.urlDate >= todayIso()) {
+    selectedDate = info.urlDate;
+    calMonth = { year: Number(selectedDate.slice(0, 4)), month: Number(selectedDate.slice(5, 7)) - 1 };
+    renderCalendar();
+  }
+
+  if (!force && lastLoadedUrl === info.baseUrl) return;
+  lastLoadedUrl = info.baseUrl;
+
+  const statusEl = $("urlLoadStatus");
+  const loadBtn = $("loadUrlBtn");
+  statusEl.textContent = "🔄 Auto-loading movie details & theaters from BookMyShow…";
+  statusEl.classList.remove("hidden");
+  loadBtn.disabled = true;
+  loadBtn.textContent = "…";
+
+  try {
+    const res = await rpc({ type: "INSPECT_URL", url: info.baseUrl, date: selectedDate });
+    if (res?.ok) {
+      if (res.movie) $("fMovie").value = res.movie;
+      if (res.city) $("fCity").value = res.city;
+      if (res.baseUrl) $("fUrl").value = res.baseUrl;
+      if (res.theaters?.length) {
+        suggestedTheaters = res.theaters.map((t) => t.name);
+        renderTheaterChips();
+        statusEl.textContent = `✓ Loaded ${res.movie || info.movie} · ${res.theaters.length} theater${res.theaters.length === 1 ? "" : "s"} found — click to select below.`;
+      } else {
+        statusEl.textContent = `✓ Loaded ${res.movie || info.movie} (${res.city || info.city}). No theaters open yet for ${formatDate(selectedDate)} — type a theater name or choose Any theater.`;
+      }
+    } else if (res?.blocked) {
+      statusEl.textContent = "⚠️ BookMyShow asked for verification — open the URL once in a tab, then click Load.";
+    } else {
+      statusEl.textContent = `✓ Filled ${info.movie} (${info.city}). Click Load to fetch theaters.`;
+    }
+  } catch {
+    statusEl.textContent = `✓ Filled ${info.movie} (${info.city}).`;
+  } finally {
+    loadBtn.disabled = false;
+    loadBtn.textContent = "Load";
+  }
+}
+
 // ---------------------------------------------------------------- Detect current BookMyShow tab
 async function detectCurrentTab() {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !tab.url || !tab.url.startsWith("https://in.bookmyshow.com/")) {
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    // Prefer active tab if it's BookMyShow, otherwise find any open BookMyShow movie tab
+    const tab =
+      tabs.find((t) => t.active && t.url?.startsWith("https://in.bookmyshow.com/")) ||
+      tabs.find((t) => t.url?.startsWith("https://in.bookmyshow.com/movies/"));
+    if (!tab?.id || !tab.url) {
       detectedPage = null;
       $("detectedBanner").classList.add("hidden");
       return null;
@@ -199,13 +300,29 @@ async function detectCurrentTab() {
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
       res = await chrome.tabs.sendMessage(tab.id, { type: "PARSE_BMS" });
     }
-    if (res?.ok && (res.movie || res.isBuyTickets)) {
-      detectedPage = res;
-      $("detectedTitle").textContent = res.movie || "BookMyShow Movie";
-      const parts = [res.city, res.urlDate ? formatDate(res.urlDate) : null, res.theaters?.length ? `${res.theaters.length} theaters visible` : null].filter(Boolean);
+    const fallbackInfo = quickParseBmsUrl(tab.url);
+    const merged = res?.ok
+      ? {
+          ...res,
+          movie: res.movie || fallbackInfo?.movie || "",
+          city: res.city || fallbackInfo?.city || "",
+          baseUrl: res.baseUrl || fallbackInfo?.baseUrl || tab.url,
+        }
+      : fallbackInfo
+        ? { ok: true, ...fallbackInfo, theaters: [] }
+        : null;
+
+    if (merged && (merged.movie || merged.baseUrl)) {
+      detectedPage = merged;
+      $("detectedTitle").textContent = merged.movie || "BookMyShow Movie";
+      const parts = [
+        merged.city,
+        merged.urlDate ? formatDate(merged.urlDate) : null,
+        merged.theaters?.length ? `${merged.theaters.length} theaters visible` : null,
+      ].filter(Boolean);
       $("detectedMeta").textContent = parts.join(" · ");
       $("detectedBanner").classList.remove("hidden");
-      return res;
+      return merged;
     }
   } catch (e) {
     console.warn("Tab detect skipped:", e);
@@ -227,7 +344,14 @@ function applyDetectedToForm(page) {
   }
   if (page.theaters?.length) {
     suggestedTheaters = page.theaters.map((t) => t.name);
+    lastLoadedUrl = page.baseUrl || "";
     renderTheaterChips();
+    const statusEl = $("urlLoadStatus");
+    statusEl.textContent = `✓ Loaded ${page.movie} · ${page.theaters.length} theaters found — click to select below.`;
+    statusEl.classList.remove("hidden");
+  } else if (page.baseUrl) {
+    // If tab was on the movie info page (/ET...) with no theaters yet, auto-load theaters from buytickets!
+    autoLoadFromUrl(page.baseUrl);
   }
 }
 
@@ -433,11 +557,27 @@ $("autofillBtn").onclick = async () => {
   const page = await detectCurrentTab();
   if (page) {
     applyDetectedToForm(page);
-    showMsg($("formMessage"), `Loaded "${page.movie}" from your current BookMyShow tab.`, true);
+    showMsg($("formMessage"), `Loaded "${page.movie}" from your BookMyShow tab.`, true);
   } else {
-    showMsg($("formMessage"), "Open a BookMyShow movie 'Book tickets' page in Chrome first, then click Read current tab.", false);
+    showMsg($("formMessage"), "Open a BookMyShow movie page in Chrome or paste its URL above.", false);
   }
 };
+
+$("loadUrlBtn").onclick = () => autoLoadFromUrl($("fUrl").value, true);
+
+$("fUrl").addEventListener("input", () => {
+  const val = $("fUrl").value.trim();
+  const info = quickParseBmsUrl(val);
+  if (!info) return;
+  if (info.movie) $("fMovie").value = info.movie;
+  if (info.city) $("fCity").value = info.city;
+  clearTimeout(urlLoadTimer);
+  urlLoadTimer = setTimeout(() => autoLoadFromUrl(val, false), 450);
+});
+
+$("fUrl").addEventListener("paste", () => {
+  setTimeout(() => autoLoadFromUrl($("fUrl").value, true), 50);
+});
 
 document.querySelectorAll("input[name='theaterMode']").forEach((r) => {
   r.addEventListener("change", () => {

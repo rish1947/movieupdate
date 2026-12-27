@@ -60,26 +60,28 @@
       <!-- ==================== NEW WATCH TAB ==================== -->
       <section id="tab-add" class="panel">
         <form id="watchForm" class="stack">
-          <div class="row-between">
-            <span class="label">BookMyShow movie</span>
-            <button type="button" id="autofillBtn" class="btn quiet sm">↻ Read current tab</button>
+          <div class="field">
+            <div class="row-between mb-1">
+              <span class="label" style="margin:0">Paste BookMyShow URL (auto-loads movie &amp; theaters)</span>
+              <button type="button" id="autofillBtn" class="btn quiet sm">↻ Current tab</button>
+            </div>
+            <div class="input-row">
+              <input id="fUrl" type="url" class="input" placeholder="https://in.bookmyshow.com/movies/payyanur/..." required />
+              <button type="button" id="loadUrlBtn" class="btn quiet sm">Load</button>
+            </div>
+            <p id="urlLoadStatus" class="muted small mt-1 hidden"></p>
           </div>
 
           <div class="field-grid">
             <label class="field">
-              <span class="field-label">Movie name</span>
-              <input id="fMovie" type="text" class="input" placeholder="e.g. Athimanoharam" required />
+              <span class="field-label">Movie name (auto-filled)</span>
+              <input id="fMovie" type="text" class="input" placeholder="Auto-loaded from URL" required />
             </label>
             <label class="field">
-              <span class="field-label">City / Town</span>
-              <input id="fCity" type="text" class="input" placeholder="e.g. Payyanur" />
+              <span class="field-label">City / Town (auto-filled)</span>
+              <input id="fCity" type="text" class="input" placeholder="Auto-loaded" />
             </label>
           </div>
-
-          <label class="field">
-            <span class="field-label">BookMyShow tickets URL</span>
-            <input id="fUrl" type="url" class="input" placeholder="https://in.bookmyshow.com/movies/.../buytickets/ET..." required />
-          </label>
 
           <div class="field">
             <span class="field-label">Target date</span>
