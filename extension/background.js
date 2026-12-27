@@ -182,12 +182,36 @@ function diffSnapshots(prevTheaters, nextTheaters) {
   return { kind: "none" };
 }
 
+function addDaysIso(iso, days) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, m - 1, d + days);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+async function rememberCityTheaters(city, theaters) {
+  if (!city || !theaters?.length) return;
+  const key = city.toLowerCase().trim();
+  const data = await chrome.storage.local.get(["cityTheaters"]);
+  const map = data.cityTheaters || {};
+  const existing = Array.isArray(map[key]) ? map[key] : [];
+  const merged = [...new Set([...theaters.map((t) => t.name), ...existing])].slice(0, 40);
+  map[key] = merged;
+  await chrome.storage.local.set({ cityTheaters: map });
+}
+
+async function getCachedCityTheaters(city) {
+  if (!city) return [];
+  const data = await chrome.storage.local.get(["cityTheaters"]);
+  return (data.cityTheaters || {})[city.toLowerCase().trim()] || [];
+}
+
 async function loadState() {
-  const data = await chrome.storage.local.get(["watches", "settings", "history"]);
+  const data = await chrome.storage.local.get(["watches", "settings", "history", "cityTheaters"]);
   return {
     watches: Array.isArray(data.watches) ? data.watches : [],
     settings: { ...DEFAULT_SETTINGS, ...(data.settings || {}) },
     history: Array.isArray(data.history) ? data.history : [],
+    cityTheaters: data.cityTheaters || {},
   };
 }
 
@@ -454,6 +478,9 @@ async function runSingleCheck(watchId) {
   w.lastError = null;
   if (parsed.movie && !w.movie) w.movie = parsed.movie;
   if (parsed.city && !w.city) w.city = parsed.city;
+  if (parsed.theaters?.length) {
+    await rememberCityTheaters(w.city || parsed.city, parsed.theaters);
+  }
 
   const matched = parsed.dateMatches ? filterTheaters(parsed.theaters, w) : [];
   const diff = diffSnapshots(w.snapshot || [], matched);
@@ -594,10 +621,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       case "INSPECT_URL": {
         const base = normalizeBaseUrl(msg.url);
-        const date = msg.date || todayIso();
-        const targetUrl = buildDateUrl(base, date);
-        const parsed = await loadAndParseBookMyShow(targetUrl, null);
-        sendResponse({ ...parsed, baseUrl: base });
+        const today = todayIso();
+        const tomorrow = addDaysIso(today, 1);
+        // After 8 PM most of today's shows have ended, so try tomorrow first to list all town theaters!
+        const tryDates = new Date().getHours() >= 20 ? [tomorrow, today] : [today, tomorrow];
+        let best = null;
+        for (const d of tryDates) {
+          const parsed = await loadAndParseBookMyShow(buildDateUrl(base, d), null);
+          if (parsed.blocked) {
+            best = parsed;
+            break;
+          }
+          if (!best || (parsed.theaters?.length || 0) > (best.theaters?.length || 0)) {
+            best = parsed;
+          }
+          if ((best.theaters?.length || 0) >= 2) break;
+        }
+        const city = best?.city || "";
+        if (best?.theaters?.length) {
+          await rememberCityTheaters(city, best.theaters);
+        }
+        const cachedNames = await getCachedCityTheaters(city);
+        const liveNames = (best?.theaters || []).map((t) => t.name);
+        const allTheaterNames = [...new Set([...liveNames, ...cachedNames])];
+        sendResponse({ ...(best || { ok: false }), baseUrl: base, allTheaterNames });
         return;
       }
       case "ADD_WATCH": {

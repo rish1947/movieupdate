@@ -235,9 +235,16 @@ async function autoLoadFromUrl(rawUrl, force = false) {
   const info = quickParseBmsUrl(rawUrl);
   if (!info) return;
 
-  // Instant 0ms fill of Movie, City, Date, and normalized buytickets URL
+  // Instant 0ms fill of Movie, City, Date, and any cached theaters for this city
   if (info.movie) $("fMovie").value = info.movie;
-  if (info.city) $("fCity").value = info.city;
+  if (info.city) {
+    $("fCity").value = info.city;
+    const cached = (appState.cityTheaters || {})[info.city.toLowerCase().trim()] || [];
+    if (cached.length) {
+      suggestedTheaters = [...new Set([...suggestedTheaters, ...cached])];
+      renderTheaterChips();
+    }
+  }
   if (info.urlDate && info.urlDate >= todayIso()) {
     selectedDate = info.urlDate;
     calMonth = { year: Number(selectedDate.slice(0, 4)), month: Number(selectedDate.slice(5, 7)) - 1 };
@@ -249,23 +256,24 @@ async function autoLoadFromUrl(rawUrl, force = false) {
 
   const statusEl = $("urlLoadStatus");
   const loadBtn = $("loadUrlBtn");
-  statusEl.textContent = "🔄 Auto-loading movie details & theaters from BookMyShow…";
+  statusEl.textContent = "🔄 Auto-loading movie & theaters from BookMyShow…";
   statusEl.classList.remove("hidden");
   loadBtn.disabled = true;
   loadBtn.textContent = "…";
 
   try {
-    const res = await rpc({ type: "INSPECT_URL", url: info.baseUrl, date: selectedDate });
+    const res = await rpc({ type: "INSPECT_URL", url: info.baseUrl });
     if (res?.ok) {
       if (res.movie) $("fMovie").value = res.movie;
       if (res.city) $("fCity").value = res.city;
       if (res.baseUrl) $("fUrl").value = res.baseUrl;
-      if (res.theaters?.length) {
-        suggestedTheaters = res.theaters.map((t) => t.name);
+      const names = res.allTheaterNames?.length ? res.allTheaterNames : (res.theaters || []).map((t) => t.name);
+      if (names.length) {
+        suggestedTheaters = [...new Set([...names, ...suggestedTheaters])];
         renderTheaterChips();
-        statusEl.textContent = `✓ Loaded ${res.movie || info.movie} · ${res.theaters.length} theater${res.theaters.length === 1 ? "" : "s"} found — click to select below.`;
+        statusEl.textContent = `✓ Loaded ${res.movie || info.movie} · ${names.length} theater${names.length === 1 ? "" : "s"} found — click to select below.`;
       } else {
-        statusEl.textContent = `✓ Loaded ${res.movie || info.movie} (${res.city || info.city}). No theaters open yet for ${formatDate(selectedDate)} — type a theater name or choose Any theater.`;
+        statusEl.textContent = `✓ Loaded ${res.movie || info.movie} (${res.city || info.city}). No theaters listed right now — choose 'Any theater' or type one.`;
       }
     } else if (res?.blocked) {
       statusEl.textContent = "⚠️ BookMyShow asked for verification — open the URL once in a tab, then click Load.";
